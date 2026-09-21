@@ -23,25 +23,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install tkinterdnd2 pyinstaller
 
-      - name: 下載 Windows 版 FFmpeg (直接抓單檔)
+      - name: 下載並放置 FFmpeg 二進位檔
         shell: pwsh
         run: |
-          # 透過 GitHub Releases 抓取預先解壓的乾淨二進位檔案
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "ffmpeg.zip"
-          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ff_temp"
+          # 下載 Windows 穩定版 FFmpeg
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest -Uri $url -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ff_extracted"
           
-          # 自動搜尋剛剛解壓出來的 exe 並強制複製到當前打包根目錄
-          $ffmpegPath = (Get-ChildItem -Path "ff_temp" -Filter "ffmpeg.exe" -Recurse).FullName
-          $ffprobePath = (Get-ChildItem -Path "ff_temp" -Filter "ffprobe.exe" -Recurse).FullName
-          
-          Copy-Item $ffmpegPath -Destination ".\ffmpeg.exe"
-          Copy-Item $ffprobePath -Destination ".\ffprobe.exe"
-          
-          # 驗證檔案是否存在（若不存在此步驟直接報錯中斷）
-          if (-not (Test-Path ".\ffmpeg.exe")) { throw "ffmpeg.exe 複製失敗！" }
-          if (-not (Test-Path ".\ffprobe.exe")) { throw "ffprobe.exe 複製失敗！" }
+          # 找出 ffmpeg.exe 與 ffprobe.exe 並複製到根目錄
+          $ffBin = (Get-ChildItem -Path "ff_extracted" -Filter "ffmpeg.exe" -Recurse).FullName
+          $probeBin = (Get-ChildItem -Path "ff_extracted" -Filter "ffprobe.exe" -Recurse).FullName
+          Copy-Item $ffBin -Destination "."
+          Copy-Item $probeBin -Destination "."
 
-      - name: 使用 PyInstaller 打包
+      - name: 執行 PyInstaller 打包
         run: |
           pyinstaller --noconfirm --onedir --windowed `
             --name "VideoTranscoder" `
@@ -49,6 +45,14 @@ jobs:
             --add-binary "ffmpeg.exe;." `
             --add-binary "ffprobe.exe;." `
             mac_universal_transcoder.py
+
+      - name: 強制確認輸出目錄包含 ffmpeg
+        shell: pwsh
+        run: |
+          # 確保 dist 資料夾內確實有包含這兩隻檔案，否則讓工作報錯
+          Copy-Item ".\ffmpeg.exe" -Destination "dist/VideoTranscoder/"
+          Copy-Item ".\ffprobe.exe" -Destination "dist/VideoTranscoder/"
+          Get-ChildItem -Path "dist/VideoTranscoder"
 
       - name: 上傳打包成果
         uses: actions/upload-artifact@v4
