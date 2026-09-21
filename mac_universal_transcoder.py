@@ -1,6 +1,8 @@
 """
 mac_universal_transcoder.py
-Windows & Mac 雙系統旗艦通用版 (進度讀取與路徑強化版)
+Windows & Mac 雙系統旗艦通用版 (自動 GPU 硬體加速版)
+- Mac M 系列晶片：自動啟用 VideoToolbox 硬體編碼
+- Windows 電腦：自動依序探測 NVENC (NVIDIA) / QSV (Intel) / AMF (AMD)，無顯卡則安全降級 CPU 超快模式
 """
 
 import os
@@ -13,7 +15,7 @@ from tkinter import filedialog, messagebox, ttk
 import re
 import ctypes
 
-# 💡 自動解析執行路徑與執行檔名稱
+# 💡 自動解析執行路徑與環境變數
 if getattr(sys, 'frozen', False):
     BUNDLE_DIR = os.path.dirname(sys.executable)
     os.environ["PATH"] = BUNDLE_DIR + os.pathsep + os.environ.get("PATH", "")
@@ -21,20 +23,46 @@ if getattr(sys, 'frozen', False):
 else:
     BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 明確取得 ffmpeg 與 ffprobe 路徑
 FFMPEG_BIN = os.path.join(BUNDLE_DIR, "ffmpeg.exe") if sys.platform == "win32" and os.path.exists(os.path.join(BUNDLE_DIR, "ffmpeg.exe")) else "ffmpeg"
 FFPROBE_BIN = os.path.join(BUNDLE_DIR, "ffprobe.exe") if sys.platform == "win32" and os.path.exists(os.path.join(BUNDLE_DIR, "ffprobe.exe")) else "ffprobe"
 
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
+# 🚀 放在這裡：自動探測當前硬體最適編碼器
+def get_best_encoder():
+    """自動偵測目前環境最適用的硬體編碼器"""
+    if sys.platform == "darwin":
+        return "h264_videotoolbox", ["-b:v", "8000k"]
+    
+    encoders_to_test = [
+        ("h264_nvenc", ["-preset", "p4", "-b:v", "8000k"]),     # NVIDIA
+        ("h264_qsv", ["-preset", "veryfast", "-b:v", "8000k"]), # Intel
+        ("h264_amf", ["-usage", "transcoding", "-b:v", "8000k"])# AMD
+    ]
+    
+    creationflags = 0x08000000 if sys.platform == "win32" else 0
+    for enc, extra_args in encoders_to_test:
+        try:
+            test_cmd = [FFMPEG_BIN, "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1", "-c:v", enc, "-f", "null", "-"]
+            res = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+            if res.returncode == 0:
+                return enc, extra_args
+        except Exception:
+            continue
+
+    return "libx264", ["-preset", "veryfast", "-crf", "22"]
+
+# 預先偵測一次硬體編碼器
+BEST_ENCODER, BEST_ENCODER_ARGS = get_best_encoder()
+
 FORMATS = {
     "YouTube 1080p (MP4)": {
         "ext": ".mp4",
-        "cmd": ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", "-b:a", "192k"]
+        "audio": ["-c:a", "aac", "-b:a", "192k"]
     },
     "通用高清 1080p (MOV)": {
         "ext": ".mov",
-        "cmd": ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", "-b:a", "192k"]
+        "audio": ["-c:a", "aac", "-b:a", "192k"]
     },
     "MPEG TV 1080p": {
         "ext": ".mpg",
@@ -68,7 +96,7 @@ class Job:
 class ProQueueApp(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Pro Video Transcoder (Universal Edition)")
+        self.title("Pro Video Transcoder (Hardware Accelerated)")
         self.geometry("820x540")
         
         self.jobs = []
@@ -127,14 +155,14 @@ class ProQueueApp(TkinterDnD.Tk):
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
 
-        hint_frame = tk.LabelFrame(self, text=" 💡 系統操作與格式說明 ", fg="#7f8c8d", font=("Arial", 10, "bold"))
+        hint_frame = tk.LabelFrame(self, text=" 💡 系統運行狀態 ", fg="#7f8c8d", font=("Arial", 10, "bold"))
         hint_frame.pack(fill="x", padx=15, pady=10, side="bottom")
         
-        hint_text = "• 拖曳支援：支援檔案總管 / Finder 直接框選多部影片拖曳加入佇列。\n" \
-                    "• 順序調整：選取項目後點擊「向上 / 向下移動」調整轉檔優先順序。\n" \
-                    "• 畫面規範：強制輸出 1920x1080 HD，非 16:9 自動補黑邊。"
+        hint_text = f"• 編碼引擎：目前使用硬體加速 [{BEST_ENCODER}]。\n" \
+                    "• 畫面規範：強制輸出 1920x1080 HD，非 16:9 自動補黑邊。\n" \
+                    "• 支援拖曳：直接將多部影片拖曳至上方列表即可排入轉檔佇列。"
         
-        lbl_hint = tk.Label(hint_frame, text=hint_text, justify="left", anchor="w", fg="#555555", font=("Arial", 10))
+        lbl_hint = tk.Label(hint_frame, text=hint_text, justify="left", anchor="w", fg="#333333", font=("Arial", 10))
         lbl_hint.pack(fill="x", padx=10, pady=5)
 
     def select_output(self):
@@ -285,7 +313,14 @@ class ProQueueApp(TkinterDnD.Tk):
         name = os.path.splitext(os.path.basename(job.file_path))[0]
         out_path = os.path.join(self.output_dir, name + fmt_config["ext"])
         vf_filter = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
-        cmd = [FFMPEG_BIN, "-y", "-i", job.file_path, "-vf", vf_filter, *fmt_config["cmd"], out_path]
+        
+        # 動態判斷：如果是 MPEG TV 保持原始參數，其餘格式啟用 GPU 硬體加速
+        if "cmd" in fmt_config:
+            video_encoding_args = fmt_config["cmd"]
+        else:
+            video_encoding_args = ["-c:v", BEST_ENCODER, *BEST_ENCODER_ARGS, *fmt_config["audio"]]
+
+        cmd = [FFMPEG_BIN, "-y", "-i", job.file_path, "-vf", vf_filter, *video_encoding_args, out_path]
         
         creationflags = 0x08000000 if sys.platform == "win32" else 0
         try:
@@ -319,7 +354,6 @@ class ProQueueApp(TkinterDnD.Tk):
         
         if not self.is_paused:
             try:
-                # 解決管線讀取卡住問題
                 for _ in range(5):
                     line = self.process.stderr.readline()
                     if not line:
