@@ -1,0 +1,49 @@
+name: Build Windows Transcoder EXE
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: 簽出專案代碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: 安裝相依套件
+        run: |
+          python -m pip install --upgrade pip
+          pip install tkinterdnd2 pyinstaller
+
+      - name: 下載並解壓 Windows 版 FFmpeg
+        shell: pwsh
+        run: |
+          # 下載 Windows 預編譯的 FFmpeg Essentials
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_extracted"
+          $binPath = Get-ChildItem -Path "ffmpeg_extracted" -Filter "ffmpeg.exe" -Recurse | Select-Object -ExpandProperty DirectoryName
+          Copy-Item "$binPath\ffmpeg.exe" -Destination "."
+          Copy-Item "$binPath\ffprobe.exe" -Destination "."
+
+      - name: 使用 PyInstaller 打包
+        run: |
+          pyinstaller --noconfirm --onedir --windowed `
+            --name "VideoTranscoder" `
+            --collect-data tkinterdnd2 `
+            --add-binary "ffmpeg.exe;." `
+            --add-binary "ffprobe.exe;." `
+            mac_universal_transcoder.py
+
+      - name: 上傳打包成果
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoTranscoder-Windows-Portable
+          path: dist/VideoTranscoder/
