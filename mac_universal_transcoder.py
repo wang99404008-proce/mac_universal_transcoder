@@ -1,6 +1,6 @@
 """
 mac_universal_transcoder.py
-Mac M2/M4 通用旗艦正式版 - 修正 PyInstaller 打包路徑不相容問題
+Windows & Mac 通用旗艦正式版 - 完美相容 Windows 打包與系統暫停機制
 """
 
 import os
@@ -11,14 +11,15 @@ import signal
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import re
+import ctypes
 
-# 如果是打包後的 exe，將目前 exe 所在資料夾加入系統 PATH，確保抓得到打包進去的 ffmpeg.exe
+# 💡 Windows / Mac 打包路徑與環境變數自動適配
 if getattr(sys, 'frozen', False):
     bundle_dir = os.path.dirname(sys.executable)
+    # 讓程式能抓到打包在同目錄下的 ffmpeg.exe 與 ffprobe.exe
     os.environ["PATH"] = bundle_dir + os.pathsep + os.environ.get("PATH", "")
     os.environ['TKDND_LIBRARY'] = os.path.join(sys._MEIPASS if hasattr(sys, '_MEIPASS') else bundle_dir, 'tkinterdnd2')
 
-# 引入拖放核心套件
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 FORMATS = {
@@ -44,7 +45,9 @@ def get_duration(file_path):
         file_path
     ]
     try:
-        output = subprocess.check_output(cmd).decode('utf-8').strip()
+        # Windows 隱藏 ffprobe 背景黑視窗
+        creationflags = 0x08000000 if sys.platform == "win32" else 0
+        output = subprocess.check_output(cmd, creationflags=creationflags).decode('utf-8').strip()
         return float(output)
     except:
         return 1.0
@@ -60,7 +63,7 @@ class Job:
 class ProQueueApp(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Pro Video Transcoder (Mac Universal Launcher)")
+        self.title("Pro Video Transcoder (Universal Edition)")
         self.geometry("820x540")
         
         self.jobs = []
@@ -71,10 +74,9 @@ class ProQueueApp(TkinterDnD.Tk):
         self.start_time = 0.0
         self.time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
-        # --- UI 佈局 ---
+        # UI 佈局
         tk.Label(self, text="🎬 旗艦多檔案佇列轉檔管理系統", font=("Arial", 16, "bold")).pack(pady=10)
 
-        # 控制列 1
         ctrl_frame = tk.Frame(self)
         ctrl_frame.pack(fill="x", padx=15, pady=5)
         
@@ -87,7 +89,6 @@ class ProQueueApp(TkinterDnD.Tk):
         self.lbl_out = tk.Label(ctrl_frame, text="尚未設定輸出路徑", fg="red")
         self.lbl_out.pack(side="left", padx=5)
 
-        # 控制列 2
         btn_frame = tk.Frame(self)
         btn_frame.pack(fill="x", padx=15, pady=5)
         tk.Button(btn_frame, text="➕ 按鈕選取多檔", command=self.add_files, bg="#3498db", fg="black").pack(side="left", padx=3)
@@ -99,7 +100,6 @@ class ProQueueApp(TkinterDnD.Tk):
         
         tk.Button(btn_frame, text="▶ 開始批次轉檔", command=self.start_batch, bg="#2ecc71", fg="black", font=("Arial", 10, "bold")).pack(side="right", padx=3)
 
-        # 任務清單表格 (Treeview)
         table_frame = tk.Frame(self)
         table_frame.pack(fill="both", expand=True, padx=15, pady=5)
         
@@ -120,18 +120,15 @@ class ProQueueApp(TkinterDnD.Tk):
         self.tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(fill="y", side="right")
 
-        # 註冊拖放事件
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
 
-        # 永久固定提示詞區域
         hint_frame = tk.LabelFrame(self, text=" 💡 系統操作與格式說明 ", fg="#7f8c8d", font=("Arial", 10, "bold"))
         hint_frame.pack(fill="x", padx=15, pady=10, side="bottom")
         
-        hint_text = "• 拖曳支援：可從 Mac Finder 直接框選多個影片，用滑鼠拖進上方表格放開，即可完成自動偵測。\n" \
-                    "• 順序調整：在表格點選任一檔案後，點擊「⬆ 向上移動」或「⬇ 向下移動」即可即時更換排隊優先權。\n" \
-                    "• 畫面規範：一律強制輸出 1920x1080 HD，原始比例不變（非 16:9 影片將自動左右或上下補黑邊）。\n" \
-                    "• 晶片優化：本軟體已針對 Apple Silicon (M2/M4) 的 macOS 異步核心優化，請安心使用。"
+        hint_text = "• 拖曳支援：支援檔案總管 / Finder 直接框選多部影片拖曳加入佇列。\n" \
+                    "• 順序調整：選取項目後點擊「向上 / 向下移動」調整轉檔優先順序。\n" \
+                    "• 畫面規範：強制輸出 1920x1080 HD，非 16:9 自動補黑邊。"
         
         lbl_hint = tk.Label(hint_frame, text=hint_text, justify="left", anchor="w", fg="#555555", font=("Arial", 10))
         lbl_hint.pack(fill="x", padx=10, pady=5)
@@ -143,7 +140,7 @@ class ProQueueApp(TkinterDnD.Tk):
             self.lbl_out.config(text=f"📂 {os.path.basename(res)}", fg="green")
 
     def add_files(self):
-        files = filedialog.askopenfilenames(filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.mpeg")])
+        files = filedialog.askopenfilenames(filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.mpeg *.mpg")])
         self.process_incoming_files(files)
 
     def handle_drop(self, event):
@@ -176,7 +173,7 @@ class ProQueueApp(TkinterDnD.Tk):
             self.tree.delete(item)
         for idx, job in enumerate(self.jobs):
             name = os.path.basename(job.file_path)
-            pct_str = f"{job.percent:.1f}%" if job.status == "轉檔中" or job.status == "已完成" else "--"
+            pct_str = f"{job.percent:.1f}%" if job.status in ("轉檔中", "已完成") else "--"
             self.tree.insert("", "end", iid=str(idx), values=(name, job.status, pct_str, job.eta))
         if selected_idx is not None and selected_idx < len(self.jobs):
             self.tree.selection_set(str(selected_idx))
@@ -186,17 +183,9 @@ class ProQueueApp(TkinterDnD.Tk):
         if not selected:
             return
         idx = int(selected[0])
-        if idx == 0:
-            return
-        if idx == self.current_idx or (idx - 1) == self.current_idx:
-            messagebox.showwarning("提示", "無法移動正在轉檔中的任務！")
+        if idx == 0 or idx == self.current_idx or (idx - 1) == self.current_idx:
             return
         self.jobs[idx], self.jobs[idx-1] = self.jobs[idx-1], self.jobs[idx]
-        if self.current_idx != -1:
-            if self.current_idx == idx:
-                self.current_idx -= 1
-            elif self.current_idx == idx - 1:
-                self.current_idx += 1
         self.refresh_table()
         self.tree.selection_set(str(idx - 1))
 
@@ -205,24 +194,15 @@ class ProQueueApp(TkinterDnD.Tk):
         if not selected:
             return
         idx = int(selected[0])
-        if idx == len(self.jobs) - 1:
-            return
-        if idx == self.current_idx or (idx + 1) == self.current_idx:
-            messagebox.showwarning("提示", "無法移動正在轉檔中的任務！")
+        if idx == len(self.jobs) - 1 or idx == self.current_idx or (idx + 1) == self.current_idx:
             return
         self.jobs[idx], self.jobs[idx+1] = self.jobs[idx+1], self.jobs[idx]
-        if self.current_idx != -1:
-            if self.current_idx == idx:
-                self.current_idx += 1
-            elif self.current_idx == idx + 1:
-                self.current_idx -= 1
         self.refresh_table()
         self.tree.selection_set(str(idx + 1))
 
     def delete_selected(self):
         selected = self.tree.selection()
         if not selected:
-            messagebox.showwarning("提示", "請先在表格中點選一個要刪除的任務！")
             return
         idx_to_del = int(selected[0])
         if idx_to_del == self.current_idx:
@@ -240,16 +220,30 @@ class ProQueueApp(TkinterDnD.Tk):
                 self.current_idx -= 1
             self.refresh_table()
 
+    # 💡 核心跨平台修復：Windows 與 Mac 專用暫停邏輯
     def toggle_pause(self):
         if self.process is None or self.current_idx == -1:
             return
+        
         job = self.jobs[self.current_idx]
         if not self.is_paused:
-            os.kill(self.process.pid, signal.SIGSTOP)
+            if sys.platform == "win32":
+                # Windows 核心 API 掛起進程
+                handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, self.process.pid)
+                ctypes.windll.ntdll.NtSuspendProcess(handle)
+                ctypes.windll.kernel32.CloseHandle(handle)
+            else:
+                os.kill(self.process.pid, signal.SIGSTOP) # Mac / Linux[cite: 1, 3]
             self.is_paused = True
             job.status = "已暫停"
         else:
-            os.kill(self.process.pid, signal.SIGCONT)
+            if sys.platform == "win32":
+                # Windows 核心 API 恢復進程
+                handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, self.process.pid)
+                ctypes.windll.ntdll.NtResumeProcess(handle)
+                ctypes.windll.kernel32.CloseHandle(handle)
+            else:
+                os.kill(self.process.pid, signal.SIGCONT) # Mac / Linux[cite: 1, 3]
             self.is_paused = False
             job.status = "轉檔中"
             self.start_time = time.time() - (self.start_time_offset if hasattr(self, 'start_time_offset') else 0)
@@ -278,52 +272,74 @@ class ProQueueApp(TkinterDnD.Tk):
             self.current_idx = -1
             messagebox.showinfo("完成", "所有批次佇列轉檔完成！")
             return
+
         self.current_idx = next_idx
         job = self.jobs[self.current_idx]
         job.status = "轉檔中"
         job.duration = get_duration(job.file_path)
         self.start_time = time.time()
         self.is_paused = False
-        selected_fmt = self.format_var.get()
-        fmt_config = FORMATS[selected_fmt]
+        
+        fmt_config = FORMATS[self.format_var.get()]
         name = os.path.splitext(os.path.basename(job.file_path))[0]
         out_path = os.path.join(self.output_dir, name + fmt_config["ext"])
         vf_filter = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
         cmd = ["ffmpeg", "-y", "-i", job.file_path, "-vf", vf_filter, *fmt_config["cmd"], out_path]
-        self.process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        os.set_blocking(self.process.stderr.fileno(), False)
+        
+        # Windows 背景執行抑制彈窗
+        creationflags = 0x08000000 if sys.platform == "win32" else 0
+        self.process = subprocess.Popen(
+            cmd, 
+            stdout=subprocess.DEVNULL, 
+            stderr=subprocess.PIPE, 
+            text=True,
+            creationflags=creationflags
+        )
+        
+        # Windows 不支援 os.set_blocking，改由後續輪詢讀取
+        if sys.platform != "win32":
+            os.set_blocking(self.process.stderr.fileno(), False)
+            
         self.refresh_table()
         self.check_progress_loop()
 
     def check_progress_loop(self):
         if self.process is None or self.current_idx == -1:
             return
+
         status = self.process.poll()
         job = self.jobs[self.current_idx]
+        
         if not self.is_paused:
             try:
+                # 讀取輸出進度（兼容 Windows / Mac）
                 while True:
-                    line = self.process.stderr.readline()
+                    if sys.platform != "win32":
+                        line = self.process.stderr.readline()
+                    else:
+                        line = self.process.stderr.readline() if status is None else ""
                     if not line:
                         break
+                    
                     match = self.time_pattern.search(line)
                     if match:
-                        hours = int(match.group(1))
-                        minutes = int(match.group(2))
-                        seconds = float(match.group(3))
+                        hours, minutes, seconds = int(match.group(1)), int(match.group(2)), float(match.group(3))
                         out_sec = hours * 3600 + minutes * 60 + seconds
                         job.percent = min(out_sec / job.duration * 100, 100)
                         elapsed = time.time() - self.start_time
                         self.start_time_offset = elapsed 
+
                         if job.percent > 0.5:
                             eta = int((elapsed / job.percent) * (100 - job.percent))
                             job.eta = f"{eta}s"
                         else:
                             job.eta = "--s"
-                        pct_str = f"{job.percent:.1f}%"
-                        self.tree.item(str(self.current_idx), values=(os.path.basename(job.file_path), job.status, pct_str, job.eta))
+                        self.tree.item(str(self.current_idx), values=(os.path.basename(job.file_path), job.status, f"{job.percent:.1f}%", job.eta))
+                    if sys.platform == "win32":
+                        break
             except OSError:
                 pass
+
         if status is not None:
             self.process.wait()
             self.process = None
