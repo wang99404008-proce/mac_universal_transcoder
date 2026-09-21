@@ -12,10 +12,11 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import re
 
-# 💡 🔥 魔術修正：強迫引導打包後的 Tcl 尋找路徑 🔥 💡
+# 如果是打包後的 exe，將目前 exe 所在資料夾加入系統 PATH，確保抓得到打包進去的 ffmpeg.exe
 if getattr(sys, 'frozen', False):
-    # 如果是打包後的狀態，自動將 TkinterDnD 的路徑塞進環境變數
-    os.environ['TKDND_LIBRARY'] = os.path.join(sys._MEIPASS, 'tkinterdnd2')
+    bundle_dir = os.path.dirname(sys.executable)
+    os.environ["PATH"] = bundle_dir + os.pathsep + os.environ.get("PATH", "")
+    os.environ['TKDND_LIBRARY'] = os.path.join(sys._MEIPASS if hasattr(sys, '_MEIPASS') else bundle_dir, 'tkinterdnd2')
 
 # 引入拖放核心套件
 from tkinterdnd2 import DND_FILES, TkinterDnD
