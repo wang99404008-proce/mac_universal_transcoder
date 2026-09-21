@@ -1,6 +1,6 @@
 """
 mac_universal_transcoder.py
-Windows & Mac 通用旗艦正式版 - 完美相容 Windows 打包與系統暫停機制
+Windows & Mac 雙系統旗艦通用版 (進度讀取與路徑強化版)
 """
 
 import os
@@ -13,12 +13,17 @@ from tkinter import filedialog, messagebox, ttk
 import re
 import ctypes
 
-# 💡 Windows / Mac 打包路徑與環境變數自動適配
+# 💡 自動解析執行路徑與執行檔名稱
 if getattr(sys, 'frozen', False):
-    bundle_dir = os.path.dirname(sys.executable)
-    # 讓程式能抓到打包在同目錄下的 ffmpeg.exe 與 ffprobe.exe
-    os.environ["PATH"] = bundle_dir + os.pathsep + os.environ.get("PATH", "")
-    os.environ['TKDND_LIBRARY'] = os.path.join(sys._MEIPASS if hasattr(sys, '_MEIPASS') else bundle_dir, 'tkinterdnd2')
+    BUNDLE_DIR = os.path.dirname(sys.executable)
+    os.environ["PATH"] = BUNDLE_DIR + os.pathsep + os.environ.get("PATH", "")
+    os.environ['TKDND_LIBRARY'] = os.path.join(sys._MEIPASS if hasattr(sys, '_MEIPASS') else BUNDLE_DIR, 'tkinterdnd2')
+else:
+    BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 明確取得 ffmpeg 與 ffprobe 路徑
+FFMPEG_BIN = os.path.join(BUNDLE_DIR, "ffmpeg.exe") if sys.platform == "win32" and os.path.exists(os.path.join(BUNDLE_DIR, "ffmpeg.exe")) else "ffmpeg"
+FFPROBE_BIN = os.path.join(BUNDLE_DIR, "ffprobe.exe") if sys.platform == "win32" and os.path.exists(os.path.join(BUNDLE_DIR, "ffprobe.exe")) else "ffprobe"
 
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
@@ -39,17 +44,17 @@ FORMATS = {
 
 def get_duration(file_path):
     cmd = [
-        "ffprobe", "-v", "error", 
+        FFPROBE_BIN, "-v", "error", 
         "-show_entries", "format=duration", 
         "-of", "default=noprint_wrappers=1:nokey=1", 
         file_path
     ]
     try:
-        # Windows 隱藏 ffprobe 背景黑視窗
         creationflags = 0x08000000 if sys.platform == "win32" else 0
-        output = subprocess.check_output(cmd, creationflags=creationflags).decode('utf-8').strip()
-        return float(output)
-    except:
+        output = subprocess.check_output(cmd, creationflags=creationflags, stderr=subprocess.DEVNULL).decode('utf-8').strip()
+        val = float(output)
+        return val if val > 0 else 1.0
+    except Exception:
         return 1.0
 
 class Job:
@@ -74,7 +79,6 @@ class ProQueueApp(TkinterDnD.Tk):
         self.start_time = 0.0
         self.time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
-        # UI 佈局
         tk.Label(self, text="🎬 旗艦多檔案佇列轉檔管理系統", font=("Arial", 16, "bold")).pack(pady=10)
 
         ctrl_frame = tk.Frame(self)
@@ -220,7 +224,6 @@ class ProQueueApp(TkinterDnD.Tk):
                 self.current_idx -= 1
             self.refresh_table()
 
-    # 💡 核心跨平台修復：Windows 與 Mac 專用暫停邏輯
     def toggle_pause(self):
         if self.process is None or self.current_idx == -1:
             return
@@ -228,22 +231,20 @@ class ProQueueApp(TkinterDnD.Tk):
         job = self.jobs[self.current_idx]
         if not self.is_paused:
             if sys.platform == "win32":
-                # Windows 核心 API 掛起進程
                 handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, self.process.pid)
                 ctypes.windll.ntdll.NtSuspendProcess(handle)
                 ctypes.windll.kernel32.CloseHandle(handle)
             else:
-                os.kill(self.process.pid, signal.SIGSTOP) # Mac / Linux[cite: 1, 3]
+                os.kill(self.process.pid, signal.SIGSTOP)[cite: 1, 3]
             self.is_paused = True
             job.status = "已暫停"
         else:
             if sys.platform == "win32":
-                # Windows 核心 API 恢復進程
                 handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, self.process.pid)
                 ctypes.windll.ntdll.NtResumeProcess(handle)
                 ctypes.windll.kernel32.CloseHandle(handle)
             else:
-                os.kill(self.process.pid, signal.SIGCONT) # Mac / Linux[cite: 1, 3]
+                os.kill(self.process.pid, signal.SIGCONT)[cite: 1, 3]
             self.is_paused = False
             job.status = "轉檔中"
             self.start_time = time.time() - (self.start_time_offset if hasattr(self, 'start_time_offset') else 0)
@@ -284,21 +285,27 @@ class ProQueueApp(TkinterDnD.Tk):
         name = os.path.splitext(os.path.basename(job.file_path))[0]
         out_path = os.path.join(self.output_dir, name + fmt_config["ext"])
         vf_filter = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
-        cmd = ["ffmpeg", "-y", "-i", job.file_path, "-vf", vf_filter, *fmt_config["cmd"], out_path]
+        cmd = [FFMPEG_BIN, "-y", "-i", job.file_path, "-vf", vf_filter, *fmt_config["cmd"], out_path]
         
-        # Windows 背景執行抑制彈窗
         creationflags = 0x08000000 if sys.platform == "win32" else 0
-        self.process = subprocess.Popen(
-            cmd, 
-            stdout=subprocess.DEVNULL, 
-            stderr=subprocess.PIPE, 
-            text=True,
-            creationflags=creationflags
-        )
-        
-        # Windows 不支援 os.set_blocking，改由後續輪詢讀取
-        if sys.platform != "win32":
-            os.set_blocking(self.process.stderr.fileno(), False)
+        try:
+            self.process = subprocess.Popen(
+                cmd, 
+                stdout=subprocess.DEVNULL, 
+                stderr=subprocess.PIPE, 
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=creationflags
+            )
+            if sys.platform != "win32":
+                os.set_blocking(self.process.stderr.fileno(), False)
+        except Exception as e:
+            messagebox.showerror("轉檔啟動失敗", f"無法啟動轉檔程序：\n{str(e)}")
+            job.status = "失敗"
+            self.current_idx = -1
+            self.refresh_table()
+            return
             
         self.refresh_table()
         self.check_progress_loop()
@@ -312,15 +319,11 @@ class ProQueueApp(TkinterDnD.Tk):
         
         if not self.is_paused:
             try:
-                # 讀取輸出進度（兼容 Windows / Mac）
-                while True:
-                    if sys.platform != "win32":
-                        line = self.process.stderr.readline()
-                    else:
-                        line = self.process.stderr.readline() if status is None else ""
+                # 解決管線讀取卡住問題
+                for _ in range(5):
+                    line = self.process.stderr.readline()
                     if not line:
                         break
-                    
                     match = self.time_pattern.search(line)
                     if match:
                         hours, minutes, seconds = int(match.group(1)), int(match.group(2)), float(match.group(3))
@@ -335,18 +338,18 @@ class ProQueueApp(TkinterDnD.Tk):
                         else:
                             job.eta = "--s"
                         self.tree.item(str(self.current_idx), values=(os.path.basename(job.file_path), job.status, f"{job.percent:.1f}%", job.eta))
-                    if sys.platform == "win32":
-                        break
-            except OSError:
+            except Exception:
                 pass
 
         if status is not None:
             self.process.wait()
             self.process = None
-            if job.status != "等待中": 
+            if status == 0:
                 job.status = "已完成"
                 job.percent = 100.0
                 job.eta = "0s"
+            else:
+                job.status = "失敗"
             self.refresh_table()
             self.after(50, self.start_next_job)
         else:
