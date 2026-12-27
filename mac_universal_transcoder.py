@@ -3,13 +3,14 @@ video_transcoder_v5.py
 影片轉檔工具 V5.2 專業版 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
 - 不內建 ffmpeg，自動讀取程式同目錄下的 ffmpeg.exe / ffprobe.exe
 - 預設啟用 NVIDIA NVENC 硬體加速，支援手動切換 GPU / CPU
+- 輸出檔案自動放入 OK 子資料夾，並保留原始檔名
+- 莫蘭迪藍灰高辨識度分層介面
 """
 
 import os
 import sys
 import re
 import json
-import time
 import subprocess
 import threading
 import tkinter as tk
@@ -38,6 +39,22 @@ FFPROBE_BIN = get_binary_path("ffprobe")
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 VALID_EXTS = ('.mp4', '.mov', '.mkv', '.avi', '.mpeg', '.mpg', '.mxf', '.ts', '.mts', '.wmv')
+
+# 🎨 介面配色（低飽和莫蘭迪藍灰系，兼顧質感與機能區分）
+COLORS = {
+    "bg": "#EAEFF3",           # 主視窗背景（霧藍灰）
+    "card_bg": "#FFFFFF",      # 區塊卡片底色
+    "header_bg": "#3A506B",    # 頂部標題列與表頭（深灰藍）
+    "header_fg": "#FFFFFF",    # 標題文字
+    "accent_blue": "#4A6FA5",  # 選擇檔案 / 瀏覽
+    "accent_teal": "#4F8A8B",  # 選擇資料夾 / 開啟資料夾
+    "accent_red": "#C85A53",   # 清除 / 停止
+    "accent_green": "#4A8F6B", # 開始轉換
+    "row_even": "#FFFFFF",     # 表格偶數列
+    "row_odd": "#F4F7FA",      # 表格奇數列
+    "text_dark": "#2C3E50",    # 主要文字
+    "text_muted": "#607080",   # 輔助說明文字
+}
 
 
 def format_duration(seconds):
@@ -115,8 +132,8 @@ class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title("影片轉檔工具 V5.2 專業版")
-        self.geometry("1120x740")
-        self.configure(bg="#f0f0f0")
+        self.geometry("1120x760")
+        self.configure(bg=COLORS["bg"])
 
         self.jobs = []
         self.is_running = False
@@ -124,34 +141,99 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.current_process = None
         self.time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
+        self._setup_styles()
         self._build_ui()
 
+    def _setup_styles(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        # 表格樣式
+        style.configure(
+            "Custom.Treeview",
+            background=COLORS["card_bg"],
+            foreground=COLORS["text_dark"],
+            fieldbackground=COLORS["card_bg"],
+            rowheight=26,
+            font=("Microsoft JhengHei", 9)
+        )
+        style.configure(
+            "Custom.Treeview.Heading",
+            background=COLORS["header_bg"],
+            foreground=COLORS["header_fg"],
+            font=("Microsoft JhengHei", 9, "bold"),
+            relief="flat"
+        )
+        style.map("Custom.Treeview.Heading", background=[("active", "#2D4057")])
+        style.map("Custom.Treeview", background=[("selected", "#D6E4F0")], foreground=[("selected", "#1A252F")])
+
+        # 進度條樣式
+        style.configure(
+            "Green.Horizontal.TProgressbar",
+            troughcolor="#DCE4EC",
+            background=COLORS["accent_green"],
+            thickness=18
+        )
+
+    def _make_btn(self, parent, text, cmd, bg, fg="#FFFFFF", width=None, bold=False):
+        font = ("Microsoft JhengHei", 9, "bold" if bold else "normal")
+        kwargs = {
+            "text": text, "command": cmd, "bg": bg, "fg": fg,
+            "activebackground": "#2D4057", "activeforeground": "#FFFFFF",
+            "font": font, "relief": "flat", "cursor": "hand2",
+            "padx": 10, "pady": 4, "bd": 0
+        }
+        if width:
+            kwargs["width"] = width
+        return tk.Button(parent, **kwargs)
+
     def _build_ui(self):
-        # 標題
-        tk.Label(self, text="影片轉檔工具 V5.2 專業版", font=("Microsoft JhengHei", 18, "bold"), bg="#f0f0f0").pack(anchor="w", padx=12, pady=(10, 4))
+        # 頂部深藍灰標題橫幅
+        banner = tk.Frame(self, bg=COLORS["header_bg"], pady=10, padx=16)
+        banner.pack(fill="x")
+        tk.Label(
+            banner, text="影片轉檔工具 V5.2 專業版",
+            font=("Microsoft JhengHei", 17, "bold"),
+            bg=COLORS["header_bg"], fg=COLORS["header_fg"]
+        ).pack(side="left")
+        tk.Label(
+            banner, text="Quadro P2000 NVENC 最佳化版",
+            font=("Microsoft JhengHei", 9),
+            bg="#4A6583", fg="#EAF2F8", padx=8, pady=2
+        ).pack(side="right")
 
         # 頂部按鈕列
-        top_btn_frame = tk.Frame(self, bg="#f0f0f0")
-        top_btn_frame.pack(fill="x", padx=12, pady=2)
+        top_btn_frame = tk.Frame(self, bg=COLORS["bg"])
+        top_btn_frame.pack(fill="x", padx=12, pady=(10, 4))
 
-        btn_specs = [
-            ("選擇影片檔案", self.add_files),
-            ("選擇整個資料夾", self.add_folder),
-            ("清除清單", self.clear_list),
-            ("選擇輸出資料夾", self.browse_output),
-            ("開啟輸出資料夾", self.open_output_dir),
-        ]
-        for text, cmd in btn_specs:
-            tk.Button(top_btn_frame, text=text, command=cmd, font=("Microsoft JhengHei", 9), padx=8, pady=2).pack(side="left", padx=(0, 6))
+        self._make_btn(top_btn_frame, "＋ 選擇影片檔案", self.add_files, COLORS["accent_blue"], bold=True).pack(side="left", padx=(0, 6))
+        self._make_btn(top_btn_frame, "＋ 選擇整個資料夾", self.add_folder, COLORS["accent_teal"]).pack(side="left", padx=(0, 6))
+        self._make_btn(top_btn_frame, "清除清單", self.clear_list, COLORS["accent_red"]).pack(side="left", padx=(0, 14))
+        self._make_btn(top_btn_frame, "設定輸出資料夾", self.browse_output, "#5C6F82").pack(side="left", padx=(0, 6))
+        self._make_btn(top_btn_frame, "開啟 OK 資料夾", self.open_output_dir, "#5C6F82").pack(side="left")
 
-        tk.Label(self, text="可拖曳影片到清單中", font=("Microsoft JhengHei", 9), bg="#f0f0f0", fg="#333333").pack(anchor="w", padx=14, pady=(2, 4))
+        tk.Label(
+            self, text="💡 可直接將影片或資料夾拖曳到下方清單中",
+            font=("Microsoft JhengHei", 9), bg=COLORS["bg"], fg=COLORS["text_muted"]
+        ).pack(anchor="w", padx=14, pady=(2, 4))
 
         # 待轉換檔案 / 影片資訊表格
-        list_group = tk.LabelFrame(self, text="待轉換檔案 / 影片資訊", font=("Microsoft JhengHei", 9), bg="#f0f0f0")
+        list_group = tk.LabelFrame(
+            self, text=" 待轉換檔案 / 影片資訊 ",
+            font=("Microsoft JhengHei", 9, "bold"),
+            bg=COLORS["card_bg"], fg=COLORS["header_bg"],
+            bd=1, relief="solid", padx=6, pady=6
+        )
         list_group.pack(fill="both", expand=True, padx=12, pady=4)
 
         columns = ("file", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
-        self.tree = ttk.Treeview(list_group, columns=columns, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(list_group, columns=columns, show="headings", selectmode="extended", style="Custom.Treeview")
+        self.tree.tag_configure("even", background=COLORS["row_even"])
+        self.tree.tag_configure("odd", background=COLORS["row_odd"])
+
         headers = [
             ("file", "檔案", 380, "w"),
             ("duration", "長度", 85, "center"),
@@ -176,91 +258,116 @@ class TranscoderV5App(TkinterDnD.Tk):
         list_group.grid_rowconfigure(0, weight=1)
         list_group.grid_columnconfigure(0, weight=1)
 
-        # 註冊拖放
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
 
         # 轉換設定區塊
-        cfg_group = tk.LabelFrame(self, text="轉換設定", font=("Microsoft JhengHei", 9), bg="#f0f0f0", padx=10, pady=8)
+        cfg_group = tk.LabelFrame(
+            self, text=" 轉換設定 ",
+            font=("Microsoft JhengHei", 9, "bold"),
+            bg=COLORS["card_bg"], fg=COLORS["header_bg"],
+            bd=1, relief="solid", padx=12, pady=8
+        )
         cfg_group.pack(fill="x", padx=12, pady=6)
 
+        lbl_kw = {"bg": COLORS["card_bg"], "fg": COLORS["text_dark"], "font": ("Microsoft JhengHei", 9)}
+
         # 第一列
-        tk.Label(cfg_group, text="輸出格式", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="輸出格式", **lbl_kw).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
         self.format_var = tk.StringVar(value="mp4")
         ttk.Combobox(cfg_group, textvariable=self.format_var, values=["mp4", "mov", "mpeg"], state="readonly", width=16).grid(row=0, column=1, sticky="w", padx=(0, 24), pady=4)
 
-        tk.Label(cfg_group, text="壓縮模式", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="壓縮模式", **lbl_kw).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
         self.quality_var = tk.StringVar(value="標準")
         ttk.Combobox(cfg_group, textvariable=self.quality_var, values=["高畫質", "標準", "輕量快速"], state="readonly", width=16).grid(row=0, column=3, sticky="w", padx=(0, 24), pady=4)
 
-        tk.Label(cfg_group, text="硬體加速", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=0, column=4, sticky="w", padx=(0, 6), pady=4)
-        # 針對 Quadro P2000 預設選用 GPU (NVIDIA NVENC)
+        tk.Label(cfg_group, text="硬體加速", bg=COLORS["card_bg"], fg=COLORS["accent_blue"], font=("Microsoft JhengHei", 9, "bold")).grid(row=0, column=4, sticky="w", padx=(0, 6), pady=4)
         self.hw_var = tk.StringVar(value="GPU (NVIDIA NVENC)")
         ttk.Combobox(cfg_group, textvariable=self.hw_var, values=["GPU (NVIDIA NVENC)", "CPU"], state="readonly", width=20).grid(row=0, column=5, sticky="w", pady=4)
 
         # 第二列
-        tk.Label(cfg_group, text="解析度", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="解析度", **lbl_kw).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=4)
         self.res_var = tk.StringVar(value="原始")
         ttk.Combobox(cfg_group, textvariable=self.res_var, values=["原始", "1920x1080", "1280x720"], state="readonly", width=16).grid(row=1, column=1, sticky="w", padx=(0, 24), pady=4)
 
-        tk.Label(cfg_group, text="FPS", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=1, column=2, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="FPS", **lbl_kw).grid(row=1, column=2, sticky="w", padx=(0, 6), pady=4)
         self.fps_var = tk.StringVar(value="原始")
         ttk.Combobox(cfg_group, textvariable=self.fps_var, values=["原始", "29.97", "30", "59.94", "60"], state="readonly", width=16).grid(row=1, column=3, sticky="w", padx=(0, 24), pady=4)
 
-        tk.Label(cfg_group, text="音量 %", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=1, column=4, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="音量 %", **lbl_kw).grid(row=1, column=4, sticky="w", padx=(0, 6), pady=4)
         self.vol_var = tk.StringVar(value="100")
-        tk.Entry(cfg_group, textvariable=self.vol_var, width=10).grid(row=1, column=5, sticky="w", pady=4)
+        tk.Entry(cfg_group, textvariable=self.vol_var, width=10, bg="#F8FAFC", relief="solid", bd=1).grid(row=1, column=5, sticky="w", pady=4)
 
         # 第三列
-        tk.Label(cfg_group, text="裁切起點", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="裁切起點", **lbl_kw).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=4)
         self.trim_start_var = tk.StringVar(value="")
-        tk.Entry(cfg_group, textvariable=self.trim_start_var, width=18).grid(row=2, column=1, sticky="w", padx=(0, 24), pady=4)
+        tk.Entry(cfg_group, textvariable=self.trim_start_var, width=18, bg="#F8FAFC", relief="solid", bd=1).grid(row=2, column=1, sticky="w", padx=(0, 24), pady=4)
 
-        tk.Label(cfg_group, text="裁切終點", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=2, column=2, sticky="w", padx=(0, 6), pady=4)
+        tk.Label(cfg_group, text="裁切終點", **lbl_kw).grid(row=2, column=2, sticky="w", padx=(0, 6), pady=4)
         self.trim_end_var = tk.StringVar(value="")
-        tk.Entry(cfg_group, textvariable=self.trim_end_var, width=18).grid(row=2, column=3, sticky="w", padx=(0, 24), pady=4)
+        tk.Entry(cfg_group, textvariable=self.trim_end_var, width=18, bg="#F8FAFC", relief="solid", bd=1).grid(row=2, column=3, sticky="w", padx=(0, 24), pady=4)
 
         self.auto_open_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(cfg_group, text="完成後自動開啟輸出資料夾", variable=self.auto_open_var, bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=2, column=4, columnspan=2, sticky="w", pady=4)
+        tk.Checkbutton(
+            cfg_group, text="完成後自動開啟 OK 資料夾",
+            variable=self.auto_open_var, bg=COLORS["card_bg"], fg=COLORS["text_dark"],
+            activebackground=COLORS["card_bg"], font=("Microsoft JhengHei", 9)
+        ).grid(row=2, column=4, columnspan=2, sticky="w", pady=4)
 
         tk.Label(
             cfg_group,
-            text="裁切格式可填 00:01:00 ；留空代表不裁切。輸出檔名前方會自動加 ok- 。(本機最佳化：預設啟用 Quadro P2000 NVENC 加速)",
-            bg="#f0f0f0", fg="#444444", font=("Microsoft JhengHei", 8)
+            text="裁切格式可填 00:01:00 ；留空代表不裁切。轉檔完成將自動建立 OK 子資料夾並維持原始檔名。",
+            bg=COLORS["card_bg"], fg=COLORS["text_muted"], font=("Microsoft JhengHei", 8)
         ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(4, 0))
 
         # 輸出位置區塊
-        out_group = tk.LabelFrame(self, text="輸出位置", font=("Microsoft JhengHei", 9), bg="#f0f0f0", padx=10, pady=6)
+        out_group = tk.LabelFrame(
+            self, text=" 輸出位置 ",
+            font=("Microsoft JhengHei", 9, "bold"),
+            bg=COLORS["card_bg"], fg=COLORS["header_bg"],
+            bd=1, relief="solid", padx=12, pady=8
+        )
         out_group.pack(fill="x", padx=12, pady=4)
 
         self.same_dir_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(out_group, text="輸出到各原始檔案所在資料夾", variable=self.same_dir_var, command=self._toggle_out_entry, bg="#f0f0f0", font=("Microsoft JhengHei", 9)).pack(side="left", padx=(0, 8))
+        tk.Checkbutton(
+            out_group, text="輸出到各原始檔案所在資料夾 (其下的 OK 資料夾)",
+            variable=self.same_dir_var, command=self._toggle_out_entry,
+            bg=COLORS["card_bg"], fg=COLORS["text_dark"],
+            activebackground=COLORS["card_bg"], font=("Microsoft JhengHei", 9)
+        ).pack(side="left", padx=(0, 10))
 
         self.out_dir_var = tk.StringVar(value="")
-        self.out_entry = tk.Entry(out_group, textvariable=self.out_dir_var)
+        self.out_entry = tk.Entry(out_group, textvariable=self.out_dir_var, bg="#F8FAFC", relief="solid", bd=1)
         self.out_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
-        self.btn_browse = tk.Button(out_group, text="瀏覽", command=self.browse_output, width=10)
+        self.btn_browse = self._make_btn(out_group, "瀏覽", self.browse_output, COLORS["accent_blue"], width=8)
         self.btn_browse.pack(side="left")
 
         # 進度區塊
-        prog_group = tk.LabelFrame(self, text="進度", font=("Microsoft JhengHei", 9), bg="#f0f0f0", padx=10, pady=6)
+        prog_group = tk.LabelFrame(
+            self, text=" 進度 ",
+            font=("Microsoft JhengHei", 9, "bold"),
+            bg=COLORS["card_bg"], fg=COLORS["header_bg"],
+            bd=1, relief="solid", padx=12, pady=6
+        )
         prog_group.pack(fill="x", padx=12, pady=4)
 
-        self.progress_bar = ttk.Progressbar(prog_group, orient="horizontal", mode="determinate", maximum=100)
+        self.progress_bar = ttk.Progressbar(prog_group, orient="horizontal", mode="determinate", maximum=100, style="Green.Horizontal.TProgressbar")
         self.progress_bar.pack(fill="x", pady=(2, 4))
 
-        self.status_label = tk.Label(prog_group, text="就緒", bg="#f0f0f0", font=("Microsoft JhengHei", 9), anchor="w")
+        self.status_label = tk.Label(prog_group, text="就緒", bg=COLORS["card_bg"], fg=COLORS["text_dark"], font=("Microsoft JhengHei", 9), anchor="w")
         self.status_label.pack(fill="x")
 
         # 底部操作按鈕
-        bot_frame = tk.Frame(self, bg="#f0f0f0")
-        bot_frame.pack(fill="x", padx=12, pady=(4, 12))
+        bot_frame = tk.Frame(self, bg=COLORS["bg"])
+        bot_frame.pack(fill="x", padx=12, pady=(6, 12))
 
-        self.btn_start = tk.Button(bot_frame, text="開始轉換", command=self.start_conversion, width=12, pady=3)
+        self.btn_start = self._make_btn(bot_frame, "▶ 開始轉換", self.start_conversion, COLORS["accent_green"], width=14, bold=True)
         self.btn_start.pack(side="left", padx=(0, 8))
 
-        self.btn_stop = tk.Button(bot_frame, text="停止", command=self.stop_conversion, width=12, pady=3, state="disabled")
+        self.btn_stop = self._make_btn(bot_frame, "■ 停止", self.stop_conversion, COLORS["accent_red"], width=12, bold=True)
+        self.btn_stop.config(state="disabled")
         self.btn_stop.pack(side="left")
 
     def _toggle_out_entry(self):
@@ -309,12 +416,14 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.update_idletasks()
         for f in new_files:
             info = probe_video_info(f)
+            idx = len(self.jobs)
+            tag = "even" if idx % 2 == 0 else "odd"
             self.jobs.append(info)
             self.tree.insert("", "end", values=(
                 info["path"], info["duration_str"], info["size_str"],
                 info["resolution"], info["fps"], info["v_codec"],
                 info["a_codec"], info["bitrate"]
-            ))
+            ), tags=(tag,))
         self.status_label.config(text=f"已加入清單（共 {len(self.jobs)} 個檔案），就緒")
 
     def clear_list(self):
@@ -333,9 +442,11 @@ class TranscoderV5App(TkinterDnD.Tk):
             self.out_dir_var.set(res)
 
     def open_output_dir(self):
-        target = self.out_dir_var.get().strip()
-        if not target and self.jobs:
-            target = os.path.dirname(self.jobs[0]["path"])
+        base = self.out_dir_var.get().strip()
+        if not base and self.jobs:
+            base = os.path.dirname(self.jobs[0]["path"])
+        ok_dir = os.path.join(base, "OK") if base else ""
+        target = ok_dir if ok_dir and os.path.isdir(ok_dir) else base
         if target and os.path.isdir(target):
             if sys.platform == "win32":
                 os.startfile(target)
@@ -356,7 +467,6 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         cmd = [FFMPEG_BIN, "-y"]
 
-        # 硬體解碼（僅在使用 NVIDIA GPU 時啟用）
         if use_gpu and fmt != "mpeg":
             cmd += ["-hwaccel", "cuda"]
 
@@ -367,7 +477,6 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         cmd += ["-i", job["path"]]
 
-        # 濾鏡（解析度縮放、補黑邊）
         if res_opt != "原始":
             w, h = res_opt.split("x")
             vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
@@ -376,7 +485,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         if fps_opt != "原始":
             cmd += ["-r", fps_opt]
 
-        # 音量濾鏡
         try:
             vol_pct = float(vol_str)
             if vol_pct != 100.0 and vol_pct >= 0:
@@ -384,7 +492,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         except Exception:
             pass
 
-        # 編碼器與壓縮模式參數（針對 Quadro P2000 NVENC 與 Xeon 4114 多核心調校）
         if fmt == "mpeg":
             b_map = {"高畫質": "20000k", "標準": "15000k", "輕量快速": "8000k"}
             cmd += ["-c:v", "mpeg2video", "-b:v", b_map[quality], "-threads", "0", "-c:a", "mp2", "-b:a", "384k"]
@@ -444,18 +551,20 @@ class TranscoderV5App(TkinterDnD.Tk):
     def _run_queue_thread(self):
         total = len(self.jobs)
         fmt_ext = {"mp4": ".mp4", "mov": ".mov", "mpeg": ".mpg"}[self.format_var.get()]
-        last_out_dir = ""
+        last_ok_dir = ""
 
         for idx, job in enumerate(self.jobs, start=1):
             if self.stop_requested:
                 break
 
-            out_dir = os.path.dirname(job["path"]) if self.same_dir_var.get() else self.out_dir_var.get().strip()
-            os.makedirs(out_dir, exist_ok=True)
-            last_out_dir = out_dir
+            base_out_dir = os.path.dirname(job["path"]) if self.same_dir_var.get() else self.out_dir_var.get().strip()
+            ok_dir = os.path.join(base_out_dir, "OK")
+            os.makedirs(ok_dir, exist_ok=True)
+            last_ok_dir = ok_dir
 
+            # 維持原始檔名，輸出至 OK 資料夾
             base_name = os.path.splitext(job["name"])[0]
-            out_path = os.path.join(out_dir, f"ok-{base_name}{fmt_ext}")
+            out_path = os.path.join(ok_dir, f"{base_name}{fmt_ext}")
             cmd = self._build_ffmpeg_cmd(job, out_path)
 
             self.after(0, lambda i=idx, t=total, n=job["name"]: self.status_label.config(text=f"轉檔中 ({i}/{t})：{n}"))
@@ -481,9 +590,9 @@ class TranscoderV5App(TkinterDnD.Tk):
             finally:
                 self.current_process = None
 
-        self.after(0, lambda d=last_out_dir: self._on_finish(d))
+        self.after(0, lambda d=last_ok_dir: self._on_finish(d))
 
-    def _on_finish(self, last_out_dir):
+    def _on_finish(self, last_ok_dir):
         self.is_running = False
         self.btn_start.config(state="normal")
         self.btn_stop.config(state="disabled")
@@ -491,10 +600,10 @@ class TranscoderV5App(TkinterDnD.Tk):
             self.status_label.config(text="已停止轉檔")
         else:
             self.progress_bar["value"] = 100
-            self.status_label.config(text="全部轉檔完成")
-            if self.auto_open_var.get() and last_out_dir and os.path.isdir(last_out_dir):
+            self.status_label.config(text="全部轉檔完成（檔案已輸出至 OK 資料夾）")
+            if self.auto_open_var.get() and last_ok_dir and os.path.isdir(last_ok_dir):
                 if sys.platform == "win32":
-                    os.startfile(last_out_dir)
+                    os.startfile(last_ok_dir)
 
 
 if __name__ == "__main__":
