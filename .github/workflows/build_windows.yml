@@ -28,7 +28,7 @@ jobs:
           pyinstaller --noconfirm --onedir --windowed `
             --name "VideoTranscoder_V5" `
             --collect-data tkinterdnd2 `
-            video_transcoder_v5.py
+            mac_universal_transcoder.py
 
       - name: 上傳打包成果
         uses: actions/upload-artifact@v4
