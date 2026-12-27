@@ -1,9 +1,9 @@
 """
 mac_universal_transcoder.py
-影片轉檔工具 V5.2 專業版 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
+影片轉檔 / 聲音等化 工具 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
 - 不內建 ffmpeg，自動讀取程式同目錄下的 ffmpeg.exe / ffprobe.exe
 - 預設啟用 NVIDIA NVENC 硬體加速，支援手動切換 GPU / CPU
-- 輸出檔案自動放入 OK 子資料夾，並保留原始檔名
+- 輸出檔案自動放入 OK 子資料夾，支援點選檔案自訂輸出檔名（按鈕或雙擊）
 - 支援清單排序（上移 / 下移 / 置頂 / 置底）與刪除所選（含 Delete 鍵）/ 整批清空
 - 支援 EBU R128 loudnorm 響度標準化（廣播 / 網路 / 峰值 -6 dB）
 - 莫蘭迪藍灰高辨識度分層介面
@@ -16,7 +16,7 @@ import json
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 if getattr(sys, 'frozen', False):
     BUNDLE_DIR = os.path.dirname(sys.executable)
@@ -56,7 +56,7 @@ COLORS = {
     "header_bg": "#3A506B",    # 頂部標題列與表頭（深灰藍）
     "header_fg": "#FFFFFF",    # 標題文字
     "accent_blue": "#4A6FA5",  # 選擇檔案 / 瀏覽
-    "accent_teal": "#4F8A8B",  # 選擇資料夾
+    "accent_teal": "#4F8A8B",  # 選擇資料夾 / 修改檔名
     "accent_purple": "#6B6F99",# 排序按鈕（上移/下移/置頂/置底）
     "accent_amber": "#C47D4E", # 刪除所選
     "accent_red": "#C85A53",   # 整批清空 / 停止
@@ -90,11 +90,20 @@ def format_size(bytes_size):
         return "--"
 
 
+def sanitize_filename(name):
+    """移除 Windows 檔名不允許的字元"""
+    cleaned = re.sub(r'[\\/:*?"<>|]', '_', name).strip()
+    return cleaned
+
+
 def probe_video_info(file_path):
     """使用 ffprobe 取得影片完整資訊"""
+    base_name = os.path.basename(file_path)
+    stem = os.path.splitext(base_name)[0]
     info = {
         "path": file_path,
-        "name": os.path.basename(file_path),
+        "name": base_name,
+        "output_name": stem,   # 預設輸出檔名（不含副檔名），可由使用者修改
         "duration_sec": 1.0,
         "duration_str": "--:--:--",
         "size_str": format_size(os.path.getsize(file_path)) if os.path.exists(file_path) else "--",
@@ -143,7 +152,7 @@ class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title("影片轉檔 / 聲音等化 工具")
-        self.geometry("1160x810")
+        self.geometry("1240x820")
         self.configure(bg=COLORS["bg"])
 
         self.jobs = []
@@ -206,23 +215,24 @@ class TranscoderV5App(TkinterDnD.Tk):
         banner = tk.Frame(self, bg=COLORS["header_bg"], pady=10, padx=16)
         banner.pack(fill="x")
         tk.Label(
-    banner, text="影片轉檔 / 聲音等化 工具",
-    font=("Microsoft JhengHei", 17, "bold"),
-    bg=COLORS["header_bg"], fg=COLORS["header_fg"]
-).pack(side="left")
+            banner, text="影片轉檔 / 聲音等化 工具",
+            font=("Microsoft JhengHei", 17, "bold"),
+            bg=COLORS["header_bg"], fg=COLORS["header_fg"]
+        ).pack(side="left")
         tk.Label(
             banner, text="Quadro P2000 NVENC 最佳化版",
             font=("Microsoft JhengHei", 9),
             bg="#4A6583", fg="#EAF2F8", padx=8, pady=2
         ).pack(side="right")
 
-        # 頂部按鈕列（加入 / 刪除 / 排序 / 輸出資料夾）
+        # 頂部按鈕列（加入 / 改名 / 刪除 / 排序 / 輸出資料夾）
         top_btn_frame = tk.Frame(self, bg=COLORS["bg"])
         top_btn_frame.pack(fill="x", padx=12, pady=(10, 4))
 
         self._make_btn(top_btn_frame, "＋ 選擇影片檔案", self.add_files, COLORS["accent_blue"], bold=True).pack(side="left", padx=(0, 5))
         self._make_btn(top_btn_frame, "＋ 選擇整個資料夾", self.add_folder, COLORS["accent_teal"]).pack(side="left", padx=(0, 12))
 
+        self._make_btn(top_btn_frame, "✎ 修改檔名", self.rename_selected, "#3B7A8C", bold=True).pack(side="left", padx=(0, 5))
         self._make_btn(top_btn_frame, "刪除所選", self.delete_selected, COLORS["accent_amber"]).pack(side="left", padx=(0, 5))
         self._make_btn(top_btn_frame, "整批清空", self.clear_list, COLORS["accent_red"]).pack(side="left", padx=(0, 12))
 
@@ -235,7 +245,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         self._make_btn(top_btn_frame, "設定輸出資料夾", self.browse_output, "#5C6F82").pack(side="right", padx=(0, 5))
 
         tk.Label(
-            self, text="可直接拖曳影片或資料夾至清單；可按住 Ctrl / Shift 多選，按 Delete 鍵刪除所選項目",
+            self, text="可直接拖曳影片或資料夾至清單；點選檔案後按「✎ 修改檔名」或雙擊該列即可自訂輸出檔名；按 Delete 鍵刪除所選項目",
             font=("Microsoft JhengHei", 9), bg=COLORS["bg"], fg=COLORS["text_muted"]
         ).pack(anchor="w", padx=14, pady=(2, 4))
 
@@ -248,21 +258,22 @@ class TranscoderV5App(TkinterDnD.Tk):
         )
         list_group.pack(fill="both", expand=True, padx=12, pady=4)
 
-        columns = ("order", "file", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
+        columns = ("order", "file", "out_name", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
         self.tree = ttk.Treeview(list_group, columns=columns, show="headings", selectmode="extended", style="Custom.Treeview")
         self.tree.tag_configure("even", background=COLORS["row_even"])
         self.tree.tag_configure("odd", background=COLORS["row_odd"])
 
         headers = [
-            ("order", "#", 42, "center"),
-            ("file", "檔案", 380, "w"),
-            ("duration", "長度", 85, "center"),
-            ("size", "大小", 90, "center"),
-            ("res", "解析度", 100, "center"),
-            ("fps", "FPS", 70, "center"),
-            ("vcodec", "影片編碼", 95, "center"),
-            ("acodec", "音訊編碼", 95, "center"),
-            ("bitrate", "Bitrate", 110, "center"),
+            ("order", "#", 40, "center"),
+            ("file", "原始檔案", 320, "w"),
+            ("out_name", "輸出檔名 (雙擊可修改)", 210, "w"),
+            ("duration", "長度", 80, "center"),
+            ("size", "大小", 85, "center"),
+            ("res", "解析度", 95, "center"),
+            ("fps", "FPS", 65, "center"),
+            ("vcodec", "影片編碼", 90, "center"),
+            ("acodec", "音訊編碼", 90, "center"),
+            ("bitrate", "Bitrate", 105, "center"),
         ]
         for col, text, width, anchor in headers:
             self.tree.heading(col, text=text)
@@ -278,8 +289,10 @@ class TranscoderV5App(TkinterDnD.Tk):
         list_group.grid_rowconfigure(0, weight=1)
         list_group.grid_columnconfigure(0, weight=1)
 
+        # 註冊拖放、雙擊改名與 Delete 快捷鍵
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
+        self.tree.bind("<Double-1>", lambda e: self.rename_selected())
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
         self.tree.bind("<BackSpace>", lambda e: self.delete_selected())
 
@@ -409,8 +422,8 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.btn_stop = self._make_btn(bot_frame, "■ 停止", self.stop_conversion, COLORS["accent_red"], width=12, bold=True)
         self.btn_stop.config(
             state="disabled",
-            fg="#FFFFFF",                  # 啟用時為白字
-            disabledforeground="#FFFFFF",  # 停用（待機）時也強制顯示白字
+            fg="#FFFFFF",
+            disabledforeground="#FFFFFF",
         )
         self.btn_stop.pack(side="left")
 
@@ -435,7 +448,8 @@ class TranscoderV5App(TkinterDnD.Tk):
         for idx, info in enumerate(self.jobs):
             tag = "even" if idx % 2 == 0 else "odd"
             iid = self.tree.insert("", "end", values=(
-                idx + 1, info["path"], info["duration_str"], info["size_str"],
+                idx + 1, info["path"], info["output_name"],
+                info["duration_str"], info["size_str"],
                 info["resolution"], info["fps"], info["v_codec"],
                 info["a_codec"], info["bitrate"]
             ), tags=(tag,))
@@ -451,9 +465,35 @@ class TranscoderV5App(TkinterDnD.Tk):
 
     def _check_not_running(self):
         if self.is_running:
-            messagebox.showwarning("提示", "轉檔進行中，請先停止後再調整清單順序或刪除檔案。")
+            messagebox.showwarning("提示", "轉檔進行中，請先停止後再調整清單或修改檔名。")
             return False
         return True
+
+    # === 修改輸出檔名 ===
+    def rename_selected(self):
+        if not self._check_not_running():
+            return
+        indices = self._get_selected_indices()
+        if not indices:
+            messagebox.showinfo("提示", "請先點選一個要修改檔名的檔案。")
+            return
+        idx = indices[0]
+        job = self.jobs[idx]
+        new_name = simpledialog.askstring(
+            "修改輸出檔名",
+            f"原始檔案：{job['name']}\n\n請輸入新的輸出檔名（不需包含副檔名）：",
+            initialvalue=job["output_name"],
+            parent=self
+        )
+        if new_name is None:
+            return
+        cleaned = sanitize_filename(new_name)
+        if not cleaned:
+            messagebox.showwarning("提示", "檔名不能為空白或僅含不允許的符號。")
+            return
+        job["output_name"] = cleaned
+        self._refresh_tree([idx])
+        self.status_label.config(text=f"已修改輸出檔名為：{cleaned}")
 
     # === 排序功能 ===
     def move_up(self):
@@ -620,7 +660,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         if fps_opt != "原始":
             cmd += ["-r", fps_opt]
 
-        # 音訊濾鏡：優先使用 EBU R128 loudnorm；未啟用才套用音量 %
         if self.loudnorm_var.get():
             af_filter = LOUDNORM_PRESETS[self.loudnorm_preset_var.get()]
             cmd += ["-af", af_filter]
@@ -702,11 +741,11 @@ class TranscoderV5App(TkinterDnD.Tk):
             os.makedirs(ok_dir, exist_ok=True)
             last_ok_dir = ok_dir
 
-            base_name = os.path.splitext(job["name"])[0]
-            out_path = os.path.join(ok_dir, f"{base_name}{fmt_ext}")
+            # 使用自訂的 output_name（未修改時預設為原始檔名）
+            out_path = os.path.join(ok_dir, f"{job['output_name']}{fmt_ext}")
             cmd = self._build_ffmpeg_cmd(job, out_path)
 
-            self.after(0, lambda i=idx, t=total, n=job["name"]: self.status_label.config(text=f"轉檔中 ({i}/{t})：{n}"))
+            self.after(0, lambda i=idx, t=total, n=f"{job['output_name']}{fmt_ext}": self.status_label.config(text=f"轉檔中 ({i}/{t})：{n}"))
             self.after(0, lambda: self.progress_bar.config(value=0))
 
             try:
