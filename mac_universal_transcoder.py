@@ -41,7 +41,7 @@ FFPROBE_BIN = get_binary_path("ffprobe")
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 VALID_EXTS = ('.mp4', '.mov', '.mkv', '.avi', '.mpeg', '.mpg', '.mxf', '.ts', '.mts', '.wmv')
 
-# 🎨 介面配色（低飽和莫蘭迪藍灰系）
+# 介面配色（低飽和莫蘭迪藍灰系）
 COLORS = {
     "bg": "#EAEFF3",           # 主視窗背景（霧藍灰）
     "card_bg": "#FFFFFF",      # 區塊卡片底色
@@ -180,6 +180,9 @@ class TranscoderV5App(TkinterDnD.Tk):
         )
 
     def _make_btn(self, parent, text, cmd, bg, fg="#FFFFFF", width=None, bold=False, padx=9):
+        # 防呆：若誤傳 tuple/list 則取整數，避免 Tkinter bad screen distance 錯誤
+        if isinstance(padx, (tuple, list)):
+            padx = padx[0] if padx else 9
         font = ("Microsoft JhengHei", 9, "bold" if bold else "normal")
         kwargs = {
             "text": text, "command": cmd, "bg": bg, "fg": fg,
@@ -221,7 +224,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         # 排序區
         self._make_btn(top_btn_frame, "⤒ 置頂", self.move_top, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
         self._make_btn(top_btn_frame, "↑ 上移", self.move_up, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
-        self._make_btn(top_btn_frame, "↓ 下移", self.move_down, COLORS["accent_purple"], padx=(0, 4))
+        self._make_btn(top_btn_frame, "↓ 下移", self.move_down, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
         self._make_btn(top_btn_frame, "⤓ 置底", self.move_bottom, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 12))
 
         # 資料夾快捷
