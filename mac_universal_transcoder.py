@@ -1,393 +1,501 @@
 """
-mac_universal_transcoder.py
-Windows & Mac 雙系統旗艦通用版 (自動 GPU 硬體加速版)
-- Mac M 系列晶片：自動啟用 VideoToolbox 硬體編碼
-- Windows 電腦：自動依序探測 NVENC (NVIDIA) / QSV (Intel) / AMF (AMD)，無顯卡則安全降級 CPU 超快模式
+video_transcoder_v5.py
+影片轉檔工具 V5.2 專業版 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
+- 不內建 ffmpeg，自動讀取程式同目錄下的 ffmpeg.exe / ffprobe.exe
+- 預設啟用 NVIDIA NVENC 硬體加速，支援手動切換 GPU / CPU
 """
 
 import os
 import sys
+import re
+import json
 import time
 import subprocess
-import signal
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import re
-import ctypes
 
-# 💡 自動解析執行路徑與環境變數
 if getattr(sys, 'frozen', False):
     BUNDLE_DIR = os.path.dirname(sys.executable)
     os.environ["PATH"] = BUNDLE_DIR + os.pathsep + os.environ.get("PATH", "")
-    os.environ['TKDND_LIBRARY'] = os.path.join(sys._MEIPASS if hasattr(sys, '_MEIPASS') else BUNDLE_DIR, 'tkinterdnd2')
+    meipass = sys._MEIPASS if hasattr(sys, '_MEIPASS') else BUNDLE_DIR
+    os.environ['TKDND_LIBRARY'] = os.path.join(meipass, 'tkinterdnd2')
 else:
     BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-FFMPEG_BIN = os.path.join(BUNDLE_DIR, "ffmpeg.exe") if sys.platform == "win32" and os.path.exists(os.path.join(BUNDLE_DIR, "ffmpeg.exe")) else "ffmpeg"
-FFPROBE_BIN = os.path.join(BUNDLE_DIR, "ffprobe.exe") if sys.platform == "win32" and os.path.exists(os.path.join(BUNDLE_DIR, "ffprobe.exe")) else "ffprobe"
-
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
-# 🚀 放在這裡：自動探測當前硬體最適編碼器
-def get_best_encoder():
-    """自動偵測目前環境最適用的硬體編碼器"""
-    if sys.platform == "darwin":
-        return "h264_videotoolbox", ["-b:v", "8000k"]
-    
-    encoders_to_test = [
-        ("h264_nvenc", ["-preset", "p4", "-b:v", "8000k"]),     # NVIDIA
-        ("h264_qsv", ["-preset", "veryfast", "-b:v", "8000k"]), # Intel
-        ("h264_amf", ["-usage", "transcoding", "-b:v", "8000k"])# AMD
-    ]
-    
-    creationflags = 0x08000000 if sys.platform == "win32" else 0
-    for enc, extra_args in encoders_to_test:
-        try:
-            test_cmd = [FFMPEG_BIN, "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1", "-c:v", enc, "-f", "null", "-"]
-            res = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
-            if res.returncode == 0:
-                return enc, extra_args
-        except Exception:
-            continue
+# 強制優先讀取與程式同一資料夾內的 ffmpeg.exe / ffprobe.exe
+def get_binary_path(name):
+    exe_name = f"{name}.exe" if sys.platform == "win32" else name
+    local_path = os.path.join(BUNDLE_DIR, exe_name)
+    if os.path.exists(local_path):
+        return local_path
+    return name
 
-    return "libx264", ["-preset", "veryfast", "-crf", "22"]
+FFMPEG_BIN = get_binary_path("ffmpeg")
+FFPROBE_BIN = get_binary_path("ffprobe")
 
-# 預先偵測一次硬體編碼器
-BEST_ENCODER, BEST_ENCODER_ARGS = get_best_encoder()
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+VALID_EXTS = ('.mp4', '.mov', '.mkv', '.avi', '.mpeg', '.mpg', '.mxf', '.ts', '.mts', '.wmv')
 
-FORMATS = {
-    "YouTube 1080p (MP4)": {
-        "ext": ".mp4",
-        "audio": ["-c:a", "aac", "-b:a", "192k"]
-    },
-    "通用高清 1080p (MOV)": {
-        "ext": ".mov",
-        "audio": ["-c:a", "aac", "-b:a", "192k"]
-    },
-    "MPEG TV 1080p": {
-        "ext": ".mpg",
-        "cmd": ["-c:v", "mpeg2video", "-b:v", "15000k", "-c:a", "mp2", "-b:a", "384k"]
+
+def format_duration(seconds):
+    try:
+        s = int(float(seconds))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+    except Exception:
+        return "00:00:00"
+
+
+def format_size(bytes_size):
+    try:
+        b = float(bytes_size)
+        if b >= 1024 ** 3:
+            return f"{b / (1024 ** 3):.2f} GB"
+        elif b >= 1024 ** 2:
+            return f"{b / (1024 ** 2):.1f} MB"
+        return f"{b / 1024:.0f} KB"
+    except Exception:
+        return "--"
+
+
+def probe_video_info(file_path):
+    """使用 ffprobe 取得影片完整資訊"""
+    info = {
+        "path": file_path,
+        "name": os.path.basename(file_path),
+        "duration_sec": 1.0,
+        "duration_str": "--:--:--",
+        "size_str": format_size(os.path.getsize(file_path)) if os.path.exists(file_path) else "--",
+        "resolution": "--",
+        "fps": "--",
+        "v_codec": "--",
+        "a_codec": "--",
+        "bitrate": "--"
     }
-}
-
-def get_duration(file_path):
     cmd = [
-        FFPROBE_BIN, "-v", "error", 
-        "-show_entries", "format=duration", 
-        "-of", "default=noprint_wrappers=1:nokey=1", 
-        file_path
+        FFPROBE_BIN, "-v", "quiet", "-print_format", "json",
+        "-show_format", "-show_streams", file_path
     ]
     try:
-        creationflags = 0x08000000 if sys.platform == "win32" else 0
-        output = subprocess.check_output(cmd, creationflags=creationflags, stderr=subprocess.DEVNULL).decode('utf-8').strip()
-        val = float(output)
-        return val if val > 0 else 1.0
+        out = subprocess.check_output(cmd, creationflags=CREATE_NO_WINDOW, stderr=subprocess.DEVNULL)
+        data = json.loads(out.decode("utf-8", errors="ignore"))
+        fmt = data.get("format", {})
+        dur = float(fmt.get("duration", 0))
+        if dur > 0:
+            info["duration_sec"] = dur
+            info["duration_str"] = format_duration(dur)
+        br = fmt.get("bit_rate")
+        if br:
+            info["bitrate"] = f"{int(br) // 1000} kbps"
+
+        for st in data.get("streams", []):
+            codec_type = st.get("codec_type")
+            if codec_type == "video" and info["v_codec"] == "--":
+                info["v_codec"] = st.get("codec_name", "--")
+                w, h = st.get("width"), st.get("height")
+                if w and h:
+                    info["resolution"] = f"{w}x{h}"
+                r_fps = st.get("r_frame_rate", "0/1")
+                if "/" in r_fps:
+                    num, den = r_fps.split("/")
+                    if float(den) > 0:
+                        info["fps"] = f"{float(num) / float(den):.2f}"
+            elif codec_type == "audio" and info["a_codec"] == "--":
+                info["a_codec"] = st.get("codec_name", "--")
     except Exception:
-        return 1.0
+        pass
+    return info
 
-class Job:
-    def __init__(self, file_path):
-        self.file_path = file_path
-        self.status = "等待中"
-        self.percent = 0.0
-        self.eta = "--s"
-        self.duration = 1.0
 
-class ProQueueApp(TkinterDnD.Tk):
+class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Pro Video Transcoder (Hardware Accelerated)")
-        self.geometry("820x540")
-        
+        self.title("影片轉檔工具 V5.2 專業版")
+        self.geometry("1120x740")
+        self.configure(bg="#f0f0f0")
+
         self.jobs = []
-        self.current_idx = -1
-        self.process = None
-        self.output_dir = ""
-        self.is_paused = False
-        self.start_time = 0.0
+        self.is_running = False
+        self.stop_requested = False
+        self.current_process = None
         self.time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
-        tk.Label(self, text="🎬 旗艦多檔案佇列轉檔管理系統", font=("Arial", 16, "bold")).pack(pady=10)
+        self._build_ui()
 
-        ctrl_frame = tk.Frame(self)
-        ctrl_frame.pack(fill="x", padx=15, pady=5)
-        
-        tk.Label(ctrl_frame, text="格式:").pack(side="left")
-        self.format_var = tk.StringVar(value="YouTube 1080p (MP4)")
-        self.combo_format = ttk.Combobox(ctrl_frame, textvariable=self.format_var, values=list(FORMATS.keys()), state="readonly", width=22)
-        self.combo_format.pack(side="left", padx=5)
+    def _build_ui(self):
+        # 標題
+        tk.Label(self, text="影片轉檔工具 V5.2 專業版", font=("Microsoft JhengHei", 18, "bold"), bg="#f0f0f0").pack(anchor="w", padx=12, pady=(10, 4))
 
-        tk.Button(ctrl_frame, text="📁 選擇輸出資料夾", command=self.select_output).pack(side="left", padx=5)
-        self.lbl_out = tk.Label(ctrl_frame, text="尚未設定輸出路徑", fg="red")
-        self.lbl_out.pack(side="left", padx=5)
+        # 頂部按鈕列
+        top_btn_frame = tk.Frame(self, bg="#f0f0f0")
+        top_btn_frame.pack(fill="x", padx=12, pady=2)
 
-        btn_frame = tk.Frame(self)
-        btn_frame.pack(fill="x", padx=15, pady=5)
-        tk.Button(btn_frame, text="➕ 按鈕選取多檔", command=self.add_files, bg="#3498db", fg="black").pack(side="left", padx=3)
-        tk.Button(btn_frame, text="❌ 刪除所選任務", command=self.delete_selected, bg="#e74c3c", fg="black").pack(side="left", padx=3)
-        tk.Button(btn_frame, text="⏯ 暫停 / 繼續", command=self.toggle_pause, bg="#f1c40f", fg="black").pack(side="left", padx=3)
-        
-        tk.Button(btn_frame, text="⬆ 向上移動", command=self.move_up, bg="#9b59b6", fg="black").pack(side="left", padx=10)
-        tk.Button(btn_frame, text="⬇ 向下移動", command=self.move_down, bg="#9b59b6", fg="black").pack(side="left", padx=3)
-        
-        tk.Button(btn_frame, text="▶ 開始批次轉檔", command=self.start_batch, bg="#2ecc71", fg="black", font=("Arial", 10, "bold")).pack(side="right", padx=3)
+        btn_specs = [
+            ("選擇影片檔案", self.add_files),
+            ("選擇整個資料夾", self.add_folder),
+            ("清除清單", self.clear_list),
+            ("選擇輸出資料夾", self.browse_output),
+            ("開啟輸出資料夾", self.open_output_dir),
+        ]
+        for text, cmd in btn_specs:
+            tk.Button(top_btn_frame, text=text, command=cmd, font=("Microsoft JhengHei", 9), padx=8, pady=2).pack(side="left", padx=(0, 6))
 
-        table_frame = tk.Frame(self)
-        table_frame.pack(fill="both", expand=True, padx=15, pady=5)
-        
-        columns = ("name", "status", "progress", "eta")
-        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        self.tree.heading("name", text="檔案名稱 (支援直接拖曳影片到此處放開)")
-        self.tree.heading("status", text="狀態")
-        self.tree.heading("progress", text="進度")
-        self.tree.heading("eta", text="剩餘時間")
-        
-        self.tree.column("name", width=370, anchor="w")
-        self.tree.column("status", width=100, anchor="center")
-        self.tree.column("progress", width=100, anchor="center")
-        self.tree.column("eta", width=100, anchor="center")
-        self.tree.pack(fill="both", expand=True, side="left")
+        tk.Label(self, text="可拖曳影片到清單中", font=("Microsoft JhengHei", 9), bg="#f0f0f0", fg="#333333").pack(anchor="w", padx=14, pady=(2, 4))
 
-        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(fill="y", side="right")
+        # 待轉換檔案 / 影片資訊表格
+        list_group = tk.LabelFrame(self, text="待轉換檔案 / 影片資訊", font=("Microsoft JhengHei", 9), bg="#f0f0f0")
+        list_group.pack(fill="both", expand=True, padx=12, pady=4)
 
+        columns = ("file", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
+        self.tree = ttk.Treeview(list_group, columns=columns, show="headings", selectmode="extended")
+        headers = [
+            ("file", "檔案", 380, "w"),
+            ("duration", "長度", 85, "center"),
+            ("size", "大小", 90, "center"),
+            ("res", "解析度", 100, "center"),
+            ("fps", "FPS", 70, "center"),
+            ("vcodec", "影片編碼", 95, "center"),
+            ("acodec", "音訊編碼", 95, "center"),
+            ("bitrate", "Bitrate", 110, "center"),
+        ]
+        for col, text, width, anchor in headers:
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, anchor=anchor)
+
+        y_scroll = ttk.Scrollbar(list_group, orient="vertical", command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(list_group, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        list_group.grid_rowconfigure(0, weight=1)
+        list_group.grid_columnconfigure(0, weight=1)
+
+        # 註冊拖放
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
 
-        hint_frame = tk.LabelFrame(self, text=" 💡 系統運行狀態 ", fg="#7f8c8d", font=("Arial", 10, "bold"))
-        hint_frame.pack(fill="x", padx=15, pady=10, side="bottom")
-        
-        hint_text = f"• 編碼引擎：目前使用硬體加速 [{BEST_ENCODER}]。\n" \
-                    "• 畫面規範：強制輸出 1920x1080 HD，非 16:9 自動補黑邊。\n" \
-                    "• 支援拖曳：直接將多部影片拖曳至上方列表即可排入轉檔佇列。"
-        
-        lbl_hint = tk.Label(hint_frame, text=hint_text, justify="left", anchor="w", fg="#333333", font=("Arial", 10))
-        lbl_hint.pack(fill="x", padx=10, pady=5)
+        # 轉換設定區塊
+        cfg_group = tk.LabelFrame(self, text="轉換設定", font=("Microsoft JhengHei", 9), bg="#f0f0f0", padx=10, pady=8)
+        cfg_group.pack(fill="x", padx=12, pady=6)
 
-    def select_output(self):
-        res = filedialog.askdirectory()
-        if res:
-            self.output_dir = res
-            self.lbl_out.config(text=f"📂 {os.path.basename(res)}", fg="green")
+        # 第一列
+        tk.Label(cfg_group, text="輸出格式", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
+        self.format_var = tk.StringVar(value="mp4")
+        ttk.Combobox(cfg_group, textvariable=self.format_var, values=["mp4", "mov", "mpeg"], state="readonly", width=16).grid(row=0, column=1, sticky="w", padx=(0, 24), pady=4)
+
+        tk.Label(cfg_group, text="壓縮模式", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
+        self.quality_var = tk.StringVar(value="標準")
+        ttk.Combobox(cfg_group, textvariable=self.quality_var, values=["高畫質", "標準", "輕量快速"], state="readonly", width=16).grid(row=0, column=3, sticky="w", padx=(0, 24), pady=4)
+
+        tk.Label(cfg_group, text="硬體加速", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=0, column=4, sticky="w", padx=(0, 6), pady=4)
+        # 針對 Quadro P2000 預設選用 GPU (NVIDIA NVENC)
+        self.hw_var = tk.StringVar(value="GPU (NVIDIA NVENC)")
+        ttk.Combobox(cfg_group, textvariable=self.hw_var, values=["GPU (NVIDIA NVENC)", "CPU"], state="readonly", width=20).grid(row=0, column=5, sticky="w", pady=4)
+
+        # 第二列
+        tk.Label(cfg_group, text="解析度", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=4)
+        self.res_var = tk.StringVar(value="原始")
+        ttk.Combobox(cfg_group, textvariable=self.res_var, values=["原始", "1920x1080", "1280x720"], state="readonly", width=16).grid(row=1, column=1, sticky="w", padx=(0, 24), pady=4)
+
+        tk.Label(cfg_group, text="FPS", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=1, column=2, sticky="w", padx=(0, 6), pady=4)
+        self.fps_var = tk.StringVar(value="原始")
+        ttk.Combobox(cfg_group, textvariable=self.fps_var, values=["原始", "29.97", "30", "59.94", "60"], state="readonly", width=16).grid(row=1, column=3, sticky="w", padx=(0, 24), pady=4)
+
+        tk.Label(cfg_group, text="音量 %", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=1, column=4, sticky="w", padx=(0, 6), pady=4)
+        self.vol_var = tk.StringVar(value="100")
+        tk.Entry(cfg_group, textvariable=self.vol_var, width=10).grid(row=1, column=5, sticky="w", pady=4)
+
+        # 第三列
+        tk.Label(cfg_group, text="裁切起點", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=4)
+        self.trim_start_var = tk.StringVar(value="")
+        tk.Entry(cfg_group, textvariable=self.trim_start_var, width=18).grid(row=2, column=1, sticky="w", padx=(0, 24), pady=4)
+
+        tk.Label(cfg_group, text="裁切終點", bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=2, column=2, sticky="w", padx=(0, 6), pady=4)
+        self.trim_end_var = tk.StringVar(value="")
+        tk.Entry(cfg_group, textvariable=self.trim_end_var, width=18).grid(row=2, column=3, sticky="w", padx=(0, 24), pady=4)
+
+        self.auto_open_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(cfg_group, text="完成後自動開啟輸出資料夾", variable=self.auto_open_var, bg="#f0f0f0", font=("Microsoft JhengHei", 9)).grid(row=2, column=4, columnspan=2, sticky="w", pady=4)
+
+        tk.Label(
+            cfg_group,
+            text="裁切格式可填 00:01:00 ；留空代表不裁切。輸出檔名前方會自動加 ok- 。(本機最佳化：預設啟用 Quadro P2000 NVENC 加速)",
+            bg="#f0f0f0", fg="#444444", font=("Microsoft JhengHei", 8)
+        ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(4, 0))
+
+        # 輸出位置區塊
+        out_group = tk.LabelFrame(self, text="輸出位置", font=("Microsoft JhengHei", 9), bg="#f0f0f0", padx=10, pady=6)
+        out_group.pack(fill="x", padx=12, pady=4)
+
+        self.same_dir_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(out_group, text="輸出到各原始檔案所在資料夾", variable=self.same_dir_var, command=self._toggle_out_entry, bg="#f0f0f0", font=("Microsoft JhengHei", 9)).pack(side="left", padx=(0, 8))
+
+        self.out_dir_var = tk.StringVar(value="")
+        self.out_entry = tk.Entry(out_group, textvariable=self.out_dir_var)
+        self.out_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.btn_browse = tk.Button(out_group, text="瀏覽", command=self.browse_output, width=10)
+        self.btn_browse.pack(side="left")
+
+        # 進度區塊
+        prog_group = tk.LabelFrame(self, text="進度", font=("Microsoft JhengHei", 9), bg="#f0f0f0", padx=10, pady=6)
+        prog_group.pack(fill="x", padx=12, pady=4)
+
+        self.progress_bar = ttk.Progressbar(prog_group, orient="horizontal", mode="determinate", maximum=100)
+        self.progress_bar.pack(fill="x", pady=(2, 4))
+
+        self.status_label = tk.Label(prog_group, text="就緒", bg="#f0f0f0", font=("Microsoft JhengHei", 9), anchor="w")
+        self.status_label.pack(fill="x")
+
+        # 底部操作按鈕
+        bot_frame = tk.Frame(self, bg="#f0f0f0")
+        bot_frame.pack(fill="x", padx=12, pady=(4, 12))
+
+        self.btn_start = tk.Button(bot_frame, text="開始轉換", command=self.start_conversion, width=12, pady=3)
+        self.btn_start.pack(side="left", padx=(0, 8))
+
+        self.btn_stop = tk.Button(bot_frame, text="停止", command=self.stop_conversion, width=12, pady=3, state="disabled")
+        self.btn_stop.pack(side="left")
+
+    def _toggle_out_entry(self):
+        state = "disabled" if self.same_dir_var.get() else "normal"
+        self.out_entry.config(state=state)
+        self.btn_browse.config(state=state)
 
     def add_files(self):
-        files = filedialog.askopenfilenames(filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.mpeg *.mpg")])
-        self.process_incoming_files(files)
+        files = filedialog.askopenfilenames(filetypes=[("Video files", "*.mp4 *.mov *.mkv *.avi *.mpeg *.mpg *.mxf *.ts *.mts *.wmv"), ("All files", "*.*")])
+        if files:
+            self._append_files(files)
+
+    def add_folder(self):
+        folder = filedialog.askdirectory()
+        if not folder:
+            return
+        files = []
+        for root, _, names in os.walk(folder):
+            for n in names:
+                if n.lower().endswith(VALID_EXTS):
+                    files.append(os.path.join(root, n))
+        if files:
+            self._append_files(files)
 
     def handle_drop(self, event):
         data = event.data
+        raw_items = re.findall(r'\{(.*?)\}', data) if '{' in data else data.split()
         files = []
-        if data.startswith('{'):
-            files = re.findall(r'\{(.*?)\}', data)
-        else:
-            files = data.split()
-        clean_files = [f.strip('"').strip("'") for f in files if f]
-        self.process_incoming_files(clean_files)
+        for item in raw_items:
+            p = item.strip('"').strip("'")
+            if os.path.isdir(p):
+                for root, _, names in os.walk(p):
+                    for n in names:
+                        if n.lower().endswith(VALID_EXTS):
+                            files.append(os.path.join(root, n))
+            elif os.path.isfile(p) and p.lower().endswith(VALID_EXTS):
+                files.append(p)
+        self._append_files(files)
 
-    def process_incoming_files(self, file_list):
-        valid_extensions = ('.mp4', '.mov', '.mkv', '.avi', '.mpeg', '.mpg')
-        added_count = 0
-        for f in file_list:
-            if os.path.isfile(f) and f.lower().endswith(valid_extensions):
-                if any(j.file_path == f for j in self.jobs):
-                    continue
-                job = Job(f)
-                self.jobs.append(job)
-                added_count += 1
-        if added_count > 0:
-            self.refresh_table()
+    def _append_files(self, file_list):
+        existing = {j["path"] for j in self.jobs}
+        new_files = [f for f in file_list if f not in existing]
+        if not new_files:
+            return
+        self.status_label.config(text=f"正在讀取 {len(new_files)} 個影片資訊...")
+        self.update_idletasks()
+        for f in new_files:
+            info = probe_video_info(f)
+            self.jobs.append(info)
+            self.tree.insert("", "end", values=(
+                info["path"], info["duration_str"], info["size_str"],
+                info["resolution"], info["fps"], info["v_codec"],
+                info["a_codec"], info["bitrate"]
+            ))
+        self.status_label.config(text=f"已加入清單（共 {len(self.jobs)} 個檔案），就緒")
 
-    def refresh_table(self):
-        selected = self.tree.selection()
-        selected_idx = int(selected[0]) if selected else None
+    def clear_list(self):
+        if self.is_running:
+            messagebox.showwarning("提示", "轉檔進行中，請先停止後再清除清單。")
+            return
+        self.jobs.clear()
         for item in self.tree.get_children():
             self.tree.delete(item)
-        for idx, job in enumerate(self.jobs):
-            name = os.path.basename(job.file_path)
-            pct_str = f"{job.percent:.1f}%" if job.status in ("轉檔中", "已完成") else "--"
-            self.tree.insert("", "end", iid=str(idx), values=(name, job.status, pct_str, job.eta))
-        if selected_idx is not None and selected_idx < len(self.jobs):
-            self.tree.selection_set(str(selected_idx))
+        self.progress_bar["value"] = 0
+        self.status_label.config(text="就緒")
 
-    def move_up(self):
-        selected = self.tree.selection()
-        if not selected:
-            return
-        idx = int(selected[0])
-        if idx == 0 or idx == self.current_idx or (idx - 1) == self.current_idx:
-            return
-        self.jobs[idx], self.jobs[idx-1] = self.jobs[idx-1], self.jobs[idx]
-        self.refresh_table()
-        self.tree.selection_set(str(idx - 1))
+    def browse_output(self):
+        res = filedialog.askdirectory()
+        if res:
+            self.out_dir_var.set(res)
 
-    def move_down(self):
-        selected = self.tree.selection()
-        if not selected:
-            return
-        idx = int(selected[0])
-        if idx == len(self.jobs) - 1 or idx == self.current_idx or (idx + 1) == self.current_idx:
-            return
-        self.jobs[idx], self.jobs[idx+1] = self.jobs[idx+1], self.jobs[idx]
-        self.refresh_table()
-        self.tree.selection_set(str(idx + 1))
-
-    def delete_selected(self):
-        selected = self.tree.selection()
-        if not selected:
-            return
-        idx_to_del = int(selected[0])
-        if idx_to_del == self.current_idx:
-            if self.process:
-                self.process.terminate()
-                self.process = None
-            self.is_paused = False
-            self.current_idx = -1
-            del self.jobs[idx_to_del]
-            self.refresh_table()
-            self.after(10, self.start_next_job)
-        else:
-            del self.jobs[idx_to_del]
-            if self.current_idx > idx_to_del:
-                self.current_idx -= 1
-            self.refresh_table()
-
-    def toggle_pause(self):
-        if self.process is None or self.current_idx == -1:
-            return
-        
-        job = self.jobs[self.current_idx]
-        if not self.is_paused:
+    def open_output_dir(self):
+        target = self.out_dir_var.get().strip()
+        if not target and self.jobs:
+            target = os.path.dirname(self.jobs[0]["path"])
+        if target and os.path.isdir(target):
             if sys.platform == "win32":
-                handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, self.process.pid)
-                ctypes.windll.ntdll.NtSuspendProcess(handle)
-                ctypes.windll.kernel32.CloseHandle(handle)
+                os.startfile(target)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", target])
             else:
-                os.kill(self.process.pid, signal.SIGSTOP)[cite: 1, 3]
-            self.is_paused = True
-            job.status = "已暫停"
-        else:
-            if sys.platform == "win32":
-                handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, self.process.pid)
-                ctypes.windll.ntdll.NtResumeProcess(handle)
-                ctypes.windll.kernel32.CloseHandle(handle)
-            else:
-                os.kill(self.process.pid, signal.SIGCONT)[cite: 1, 3]
-            self.is_paused = False
-            job.status = "轉檔中"
-            self.start_time = time.time() - (self.start_time_offset if hasattr(self, 'start_time_offset') else 0)
-        self.refresh_table()
+                subprocess.Popen(["xdg-open", target])
 
-    def start_batch(self):
-        if not self.output_dir:
-            messagebox.showwarning("提示", "請先設定輸出資料夾！")
-            return
-        if not self.jobs:
-            messagebox.showwarning("提示", "佇列中目前沒有任何檔案！")
-            return
-        if self.current_idx != -1:
-            messagebox.showwarning("提示", "批次轉檔已經在運行中！")
-            return
-        self.current_idx = -1
-        self.start_next_job()
+    def _build_ffmpeg_cmd(self, job, out_path):
+        fmt = self.format_var.get()
+        quality = self.quality_var.get()
+        use_gpu = "GPU" in self.hw_var.get()
+        res_opt = self.res_var.get()
+        fps_opt = self.fps_var.get()
+        vol_str = self.vol_var.get().strip()
+        trim_s = self.trim_start_var.get().strip()
+        trim_e = self.trim_end_var.get().strip()
 
-    def start_next_job(self):
-        next_idx = -1
-        for i, job in enumerate(self.jobs):
-            if job.status == "等待中":
-                next_idx = i
-                break
-        if next_idx == -1:
-            self.current_idx = -1
-            messagebox.showinfo("完成", "所有批次佇列轉檔完成！")
-            return
+        cmd = [FFMPEG_BIN, "-y"]
 
-        self.current_idx = next_idx
-        job = self.jobs[self.current_idx]
-        job.status = "轉檔中"
-        job.duration = get_duration(job.file_path)
-        self.start_time = time.time()
-        self.is_paused = False
-        
-        fmt_config = FORMATS[self.format_var.get()]
-        name = os.path.splitext(os.path.basename(job.file_path))[0]
-        out_path = os.path.join(self.output_dir, name + fmt_config["ext"])
-        vf_filter = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
-        
-        # 動態判斷：如果是 MPEG TV 保持原始參數，其餘格式啟用 GPU 硬體加速
-        if "cmd" in fmt_config:
-            video_encoding_args = fmt_config["cmd"]
-        else:
-            video_encoding_args = ["-c:v", BEST_ENCODER, *BEST_ENCODER_ARGS, *fmt_config["audio"]]
+        # 硬體解碼（僅在使用 NVIDIA GPU 時啟用）
+        if use_gpu and fmt != "mpeg":
+            cmd += ["-hwaccel", "cuda"]
 
-        cmd = [FFMPEG_BIN, "-y", "-i", job.file_path, "-vf", vf_filter, *video_encoding_args, out_path]
-        
-        creationflags = 0x08000000 if sys.platform == "win32" else 0
+        if trim_s:
+            cmd += ["-ss", trim_s]
+        if trim_e:
+            cmd += ["-to", trim_e]
+
+        cmd += ["-i", job["path"]]
+
+        # 濾鏡（解析度縮放、補黑邊）
+        if res_opt != "原始":
+            w, h = res_opt.split("x")
+            vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+            cmd += ["-vf", vf]
+
+        if fps_opt != "原始":
+            cmd += ["-r", fps_opt]
+
+        # 音量濾鏡
         try:
-            self.process = subprocess.Popen(
-                cmd, 
-                stdout=subprocess.DEVNULL, 
-                stderr=subprocess.PIPE, 
-                text=True,
-                encoding="utf-8",
-                errors="ignore",
-                creationflags=creationflags
-            )
-            if sys.platform != "win32":
-                os.set_blocking(self.process.stderr.fileno(), False)
-        except Exception as e:
-            messagebox.showerror("轉檔啟動失敗", f"無法啟動轉檔程序：\n{str(e)}")
-            job.status = "失敗"
-            self.current_idx = -1
-            self.refresh_table()
-            return
-            
-        self.refresh_table()
-        self.check_progress_loop()
+            vol_pct = float(vol_str)
+            if vol_pct != 100.0 and vol_pct >= 0:
+                cmd += ["-af", f"volume={vol_pct / 100.0:.2f}"]
+        except Exception:
+            pass
 
-    def check_progress_loop(self):
-        if self.process is None or self.current_idx == -1:
+        # 編碼器與壓縮模式參數（針對 Quadro P2000 NVENC 與 Xeon 4114 多核心調校）
+        if fmt == "mpeg":
+            b_map = {"高畫質": "20000k", "標準": "15000k", "輕量快速": "8000k"}
+            cmd += ["-c:v", "mpeg2video", "-b:v", b_map[quality], "-threads", "0", "-c:a", "mp2", "-b:a", "384k"]
+        else:
+            if use_gpu:
+                cq_map = {"高畫質": "19", "標準": "23", "輕量快速": "27"}
+                preset_map = {"高畫質": "p5", "標準": "p4", "輕量快速": "p1"}
+                cmd += [
+                    "-c:v", "h264_nvenc",
+                    "-preset", preset_map[quality],
+                    "-rc", "vbr",
+                    "-cq", cq_map[quality],
+                    "-b:v", "0",
+                    "-c:a", "aac", "-b:a", "192k"
+                ]
+            else:
+                crf_map = {"高畫質": "18", "標準": "22", "輕量快速": "26"}
+                preset_map = {"高畫質": "medium", "標準": "veryfast", "輕量快速": "superfast"}
+                cmd += [
+                    "-c:v", "libx264",
+                    "-preset", preset_map[quality],
+                    "-crf", crf_map[quality],
+                    "-threads", "0",
+                    "-c:a", "aac", "-b:a", "192k"
+                ]
+
+        cmd.append(out_path)
+        return cmd
+
+    def start_conversion(self):
+        if not self.jobs:
+            messagebox.showwarning("提示", "清單目前是空的，請先加入影片。")
+            return
+        if not self.same_dir_var.get() and not self.out_dir_var.get().strip():
+            messagebox.showwarning("提示", "請先設定輸出資料夾，或勾選「輸出到各原始檔案所在資料夾」。")
+            return
+        if not os.path.exists(FFMPEG_BIN) and sys.platform == "win32":
+            messagebox.showerror("找不到轉檔核心", f"請將 ffmpeg.exe 與 ffprobe.exe 放入此資料夾：\n{BUNDLE_DIR}")
             return
 
-        status = self.process.poll()
-        job = self.jobs[self.current_idx]
-        
-        if not self.is_paused:
+        self.is_running = True
+        self.stop_requested = False
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+
+        threading.Thread(target=self._run_queue_thread, daemon=True).start()
+
+    def stop_conversion(self):
+        self.stop_requested = True
+        if self.current_process:
             try:
-                for _ in range(5):
-                    line = self.process.stderr.readline()
-                    if not line:
-                        break
-                    match = self.time_pattern.search(line)
-                    if match:
-                        hours, minutes, seconds = int(match.group(1)), int(match.group(2)), float(match.group(3))
-                        out_sec = hours * 3600 + minutes * 60 + seconds
-                        job.percent = min(out_sec / job.duration * 100, 100)
-                        elapsed = time.time() - self.start_time
-                        self.start_time_offset = elapsed 
-
-                        if job.percent > 0.5:
-                            eta = int((elapsed / job.percent) * (100 - job.percent))
-                            job.eta = f"{eta}s"
-                        else:
-                            job.eta = "--s"
-                        self.tree.item(str(self.current_idx), values=(os.path.basename(job.file_path), job.status, f"{job.percent:.1f}%", job.eta))
+                self.current_process.terminate()
             except Exception:
                 pass
+        self.status_label.config(text="正在停止轉檔...")
 
-        if status is not None:
-            self.process.wait()
-            self.process = None
-            if status == 0:
-                job.status = "已完成"
-                job.percent = 100.0
-                job.eta = "0s"
-            else:
-                job.status = "失敗"
-            self.refresh_table()
-            self.after(50, self.start_next_job)
+    def _run_queue_thread(self):
+        total = len(self.jobs)
+        fmt_ext = {"mp4": ".mp4", "mov": ".mov", "mpeg": ".mpg"}[self.format_var.get()]
+        last_out_dir = ""
+
+        for idx, job in enumerate(self.jobs, start=1):
+            if self.stop_requested:
+                break
+
+            out_dir = os.path.dirname(job["path"]) if self.same_dir_var.get() else self.out_dir_var.get().strip()
+            os.makedirs(out_dir, exist_ok=True)
+            last_out_dir = out_dir
+
+            base_name = os.path.splitext(job["name"])[0]
+            out_path = os.path.join(out_dir, f"ok-{base_name}{fmt_ext}")
+            cmd = self._build_ffmpeg_cmd(job, out_path)
+
+            self.after(0, lambda i=idx, t=total, n=job["name"]: self.status_label.config(text=f"轉檔中 ({i}/{t})：{n}"))
+            self.after(0, lambda: self.progress_bar.config(value=0))
+
+            try:
+                self.current_process = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="ignore",
+                    creationflags=CREATE_NO_WINDOW
+                )
+                for line in self.current_process.stderr:
+                    if self.stop_requested:
+                        break
+                    m = self.time_pattern.search(line)
+                    if m and job["duration_sec"] > 0:
+                        h, mi, sec = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                        pct = min((h * 3600 + mi * 60 + sec) / job["duration_sec"] * 100, 100)
+                        self.after(0, lambda p=pct: self.progress_bar.config(value=p))
+                self.current_process.wait()
+            except Exception as e:
+                self.after(0, lambda err=str(e): messagebox.showerror("轉檔錯誤", err))
+            finally:
+                self.current_process = None
+
+        self.after(0, lambda d=last_out_dir: self._on_finish(d))
+
+    def _on_finish(self, last_out_dir):
+        self.is_running = False
+        self.btn_start.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        if self.stop_requested:
+            self.status_label.config(text="已停止轉檔")
         else:
-            self.after(50, self.check_progress_loop)
+            self.progress_bar["value"] = 100
+            self.status_label.config(text="全部轉檔完成")
+            if self.auto_open_var.get() and last_out_dir and os.path.isdir(last_out_dir):
+                if sys.platform == "win32":
+                    os.startfile(last_out_dir)
+
 
 if __name__ == "__main__":
-    ProQueueApp().mainloop()
+    TranscoderV5App().mainloop()
