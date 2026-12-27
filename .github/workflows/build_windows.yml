@@ -13,23 +13,45 @@ jobs:
       - name: 簽出專案代碼
         uses: actions/checkout@v4
 
-      - name: 設定 Python 環境
+      - name: 設定 Python 環境 (使用官方標準版)
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          architecture: 'x64'
 
       - name: 安裝相依套件
         run: |
           python -m pip install --upgrade pip
           pip install tkinterdnd2 pyinstaller
 
-      - name: 執行 PyInstaller 打包 (不包含 ffmpeg)
+      - name: 檢查並打包 (強制納入 _tkinter 與 tcl/tk DLL)
+        shell: pwsh
         run: |
+          # 取得當前 Python 安裝目錄
+          $pyDir = (python -c "import sys, os; print(os.path.dirname(sys.executable))").Trim()
+          Write-Host "Python Dir: $pyDir"
+
+          # 確認 tkinter 可以正常載入
+          python -c "import tkinter, _tkinter; print('tkinter OK!')"
+
+          # 收集 _tkinter.pyd 與 tcl/tk DLL
+          $pyd = Join-Path $pyDir "DLLs\_tkinter.pyd"
+          $tclDll = Join-Path $pyDir "DLLs\tcl86t.dll"
+          $tkDll = Join-Path $pyDir "DLLs\tk86t.dll"
+
+          $extraArgs = @()
+          if (Test-Path $pyd) { $extraArgs += "--add-binary"; $extraArgs += "$pyd;." }
+          if (Test-Path $tclDll) { $extraArgs += "--add-binary"; $extraArgs += "$tclDll;." }
+          if (Test-Path $tkDll) { $extraArgs += "--add-binary"; $extraArgs += "$tkDll;." }
+
+          # 執行 PyInstaller
           pyinstaller --noconfirm --onedir --windowed `
             --name "VideoTranscoder" `
             --hidden-import=tkinter `
             --hidden-import=_tkinter `
+            --collect-all tkinter `
             --collect-all tkinterdnd2 `
+            @extraArgs `
             mac_universal_transcoder.py
 
       - name: 上傳打包成果
