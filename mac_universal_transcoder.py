@@ -1,10 +1,10 @@
 """
 mac_universal_transcoder.py
-影片轉檔 / 聲音等化 工具 (全新分頁式工作台版 - 支援轉檔中動態調整順序)
+影片轉檔 / 聲音等化 工具 (全新分頁式工作台版 - 支援暫停/繼續與動態調整順序)
 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
 - 不內建 ffmpeg，自動讀取程式同目錄下的 ffmpeg.exe / ffprobe.exe
 - 四大分頁：檔案佇列 / 視訊與剪輯 / 聲音等化 / 輸出設定
-- 底部常駐進度條與開始/停止控制列（停止鍵白字）
+- 底部常駐進度條與開始/繼續、暫停、停止/取消控制列
 - 支援狀態驅動佇列：轉檔進行中仍可調整「等待中」影片的順序、刪除或修改檔名
 - 輸出檔案自動放入 OK 子資料夾
 - 莫蘭迪藍灰配色
@@ -14,6 +14,8 @@ import os
 import sys
 import re
 import json
+import signal
+import ctypes
 import subprocess
 import threading
 import tkinter as tk
@@ -63,7 +65,7 @@ COLORS = {
     "accent_blue": "#4A6FA5",  # 主要動作（藍）
     "accent_teal": "#4F8A8B",  # 輔助動作（青綠）
     "accent_purple": "#6B6F99",# 排序按鈕（灰紫）
-    "accent_amber": "#C47D4E", # 刪除所選（赭橘）
+    "accent_amber": "#C47D4E", # 刪除所選 / 暫停（赭橘）
     "accent_red": "#C85A53",   # 清空 / 停止（磚紅）
     "accent_green": "#4A8F6B", # 開始轉換（翠綠）
     "row_even": "#FFFFFF",
@@ -72,6 +74,38 @@ COLORS = {
     "text_muted": "#607080",
     "border": "#CBD5E1",
 }
+
+
+def suspend_process(proc):
+    """暫停子程序（Windows 使用 NtSuspendProcess，Mac/Linux 使用 SIGSTOP）"""
+    if not proc:
+        return
+    try:
+        if sys.platform == "win32":
+            handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, proc.pid)
+            if handle:
+                ctypes.windll.ntdll.NtSuspendProcess(handle)
+                ctypes.windll.kernel32.CloseHandle(handle)
+        else:
+            os.kill(proc.pid, signal.SIGSTOP)
+    except Exception:
+        pass
+
+
+def resume_process(proc):
+    """繼續子程序（Windows 使用 NtResumeProcess，Mac/Linux 使用 SIGCONT）"""
+    if not proc:
+        return
+    try:
+        if sys.platform == "win32":
+            handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, proc.pid)
+            if handle:
+                ctypes.windll.ntdll.NtResumeProcess(handle)
+                ctypes.windll.kernel32.CloseHandle(handle)
+        else:
+            os.kill(proc.pid, signal.SIGCONT)
+    except Exception:
+        pass
 
 
 def format_duration(seconds):
@@ -162,8 +196,10 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         self.jobs = []
         self.is_running = False
+        self.is_paused = False
         self.stop_requested = False
         self.current_process = None
+        self.current_job = None
         self.time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
         self._setup_styles()
@@ -264,7 +300,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         self._build_audio_tab()
         self._build_output_tab()
 
-        # 底部常駐控制列（進度條 + 開始/停止）
+        # 底部常駐控制列（進度條 + 開始/暫停/停止取消）
         footer = tk.Frame(self, bg=COLORS["card_bg"], bd=1, relief="solid", padx=16, pady=10)
         footer.pack(fill="x", padx=14, pady=(0, 12))
 
@@ -289,13 +325,25 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         self.btn_start = self._make_btn(
             right_btns, "▶ 開始轉換", self.start_conversion,
-            COLORS["accent_green"], width=13, bold=True, pady=7
+            COLORS["accent_green"], width=12, bold=True, pady=7
         )
-        self.btn_start.pack(side="left", padx=(0, 8))
+        self.btn_start.config(disabledforeground="#FFFFFF")
+        self.btn_start.pack(side="left", padx=(0, 6))
+
+        self.btn_pause = self._make_btn(
+            right_btns, "⏸ 暫停", self.pause_conversion,
+            COLORS["accent_amber"], width=9, bold=True, pady=7
+        )
+        self.btn_pause.config(
+            state="disabled",
+            fg="#FFFFFF",
+            disabledforeground="#FFFFFF",
+        )
+        self.btn_pause.pack(side="left", padx=(0, 6))
 
         self.btn_stop = self._make_btn(
-            right_btns, "■ 停止", self.stop_conversion,
-            COLORS["accent_red"], width=10, bold=True, pady=7
+            right_btns, "■ 停止/取消", self.stop_conversion,
+            COLORS["accent_red"], width=11, bold=True, pady=7
         )
         self.btn_stop.config(
             state="disabled",
@@ -555,8 +603,8 @@ class TranscoderV5App(TkinterDnD.Tk):
         return sorted(self.tree.index(item) for item in self.tree.selection())
 
     def _is_locked_index(self, idx):
-        """只有正在轉檔中的那一支任務鎖定，其餘皆可於轉檔時調整順序"""
-        return 0 <= idx < len(self.jobs) and self.jobs[idx].get("status") == "轉檔中"
+        """只有正在轉檔中或已暫停的那一支任務鎖定，其餘皆可調整順序"""
+        return 0 <= idx < len(self.jobs) and self.jobs[idx].get("status") in ("轉檔中", "已暫停")
 
     def rename_selected(self):
         indices = self._get_selected_indices()
@@ -565,7 +613,7 @@ class TranscoderV5App(TkinterDnD.Tk):
             return
         idx = indices[0]
         if self._is_locked_index(idx):
-            messagebox.showwarning("提示", "此檔案正在轉檔中，無法修改輸出檔名。")
+            messagebox.showwarning("提示", "此檔案正在轉檔中或已暫停，無法修改輸出檔名。")
             return
         job = self.jobs[idx]
         new_name = simpledialog.askstring(
@@ -615,7 +663,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         if not indices:
             return
         if any(self._is_locked_index(i) for i in indices):
-            messagebox.showinfo("提示", "正在轉檔中的檔案無法移動，請僅選取等待中的檔案。")
+            messagebox.showinfo("提示", "正在轉檔中或已暫停的檔案無法移動，請僅選取等待中的檔案。")
             return
         idx_set = set(indices)
         selected = [self.jobs[i] for i in indices]
@@ -623,7 +671,7 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         insert_at = 0
         for i, j in enumerate(remaining):
-            if j.get("status") in ("已完成", "轉檔中"):
+            if j.get("status") in ("已完成", "轉檔中", "已暫停"):
                 insert_at = i + 1
             else:
                 break
@@ -636,7 +684,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         if not indices:
             return
         if any(self._is_locked_index(i) for i in indices):
-            messagebox.showinfo("提示", "正在轉檔中的檔案無法移動，請僅選取等待中的檔案。")
+            messagebox.showinfo("提示", "正在轉檔中或已暫停的檔案無法移動，請僅選取等待中的檔案。")
             return
         idx_set = set(indices)
         selected = [self.jobs[i] for i in indices]
@@ -650,7 +698,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         if not indices:
             return
         if any(self._is_locked_index(i) for i in indices):
-            messagebox.showwarning("提示", "無法刪除正在轉檔中的檔案，請先停止轉檔。")
+            messagebox.showwarning("提示", "無法刪除正在轉檔中或已暫停的檔案，請先停止/取消轉檔。")
             return
         idx_set = set(indices)
         self.jobs = [j for idx, j in enumerate(self.jobs) if idx not in idx_set]
@@ -660,7 +708,7 @@ class TranscoderV5App(TkinterDnD.Tk):
 
     def clear_list(self):
         if self.is_running:
-            messagebox.showwarning("提示", "轉檔進行中，請先停止後再整批清空。")
+            messagebox.showwarning("提示", "轉檔進行中或暫停中，請先停止/取消後再整批清空。")
             return
         if not self.jobs:
             return
@@ -803,6 +851,18 @@ class TranscoderV5App(TkinterDnD.Tk):
         return cmd
 
     def start_conversion(self):
+        # 若處於暫停狀態，按下開始轉換直接從中斷處繼續
+        if self.is_running and self.is_paused:
+            resume_process(self.current_process)
+            self.is_paused = False
+            if self.current_job:
+                self.current_job["status"] = "轉檔中"
+                self._refresh_tree()
+            self.btn_start.config(text="▶ 開始轉換", state="disabled")
+            self.btn_pause.config(state="normal")
+            self.status_label.config(text=f"繼續轉檔中：{self.current_job['output_name'] if self.current_job else ''}")
+            return
+
         if not self.jobs:
             self.notebook.select(self.tab_queue)
             messagebox.showwarning("提示", "清單目前是空的，請先加入影片。")
@@ -821,20 +881,38 @@ class TranscoderV5App(TkinterDnD.Tk):
             self._refresh_tree()
 
         self.is_running = True
+        self.is_paused = False
         self.stop_requested = False
-        self.btn_start.config(state="disabled")
+        self.btn_start.config(text="▶ 開始轉換", state="disabled")
+        self.btn_pause.config(state="normal")
         self.btn_stop.config(state="normal")
 
         threading.Thread(target=self._run_queue_thread, daemon=True).start()
 
+    def pause_conversion(self):
+        if not self.is_running or self.is_paused or not self.current_process:
+            return
+        suspend_process(self.current_process)
+        self.is_paused = True
+        if self.current_job:
+            self.current_job["status"] = "已暫停"
+            self._refresh_tree()
+        self.btn_start.config(text="▶ 繼續轉換", state="normal")
+        self.btn_pause.config(state="disabled")
+        self.status_label.config(text="已暫停（點擊「▶ 繼續轉換」可從停止處接續）")
+
     def stop_conversion(self):
         self.stop_requested = True
+        # 若處於暫停狀態，先解除凍結再終止，避免背景程序卡死
+        if self.is_paused and self.current_process:
+            resume_process(self.current_process)
+            self.is_paused = False
         if self.current_process:
             try:
                 self.current_process.terminate()
             except Exception:
                 pass
-        self.status_label.config(text="正在停止轉檔...")
+        self.status_label.config(text="正在停止/取消轉檔...")
 
     def _run_queue_thread(self):
         fmt_ext = {"mp4": ".mp4", "mov": ".mov", "mpeg": ".mpg"}[self.format_var.get()]
@@ -850,6 +928,7 @@ class TranscoderV5App(TkinterDnD.Tk):
             if target_job is None:
                 break
 
+            self.current_job = target_job
             target_job["status"] = "轉檔中"
             self.after(0, self._refresh_tree)
 
@@ -890,16 +969,19 @@ class TranscoderV5App(TkinterDnD.Tk):
                 self.after(0, lambda err=str(e): messagebox.showerror("轉檔錯誤", err))
             finally:
                 self.current_process = None
+                self.current_job = None
                 self.after(0, self._refresh_tree)
 
         self.after(0, lambda d=last_ok_dir: self._on_finish(d))
 
     def _on_finish(self, last_ok_dir):
         self.is_running = False
-        self.btn_start.config(state="normal")
+        self.is_paused = False
+        self.btn_start.config(text="▶ 開始轉換", state="normal")
+        self.btn_pause.config(state="disabled")
         self.btn_stop.config(state="disabled")
         if self.stop_requested:
-            self.status_label.config(text="已停止轉檔")
+            self.status_label.config(text="已停止/取消轉檔")
         else:
             self.progress_bar["value"] = 100
             self.status_label.config(text="全部轉檔完成（檔案已輸出至 OK 資料夾）")
