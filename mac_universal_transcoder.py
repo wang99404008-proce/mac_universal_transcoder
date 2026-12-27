@@ -142,7 +142,7 @@ def probe_video_info(file_path):
 class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
-        self.title("影片轉檔工具 V5.2 專業版")
+        self.title("影片轉檔 / 聲音等化 工具")
         self.geometry("1160x810")
         self.configure(bg=COLORS["bg"])
 
@@ -206,10 +206,10 @@ class TranscoderV5App(TkinterDnD.Tk):
         banner = tk.Frame(self, bg=COLORS["header_bg"], pady=10, padx=16)
         banner.pack(fill="x")
         tk.Label(
-            banner, text="影片轉檔工具 V5.2 專業版",
-            font=("Microsoft JhengHei", 17, "bold"),
-            bg=COLORS["header_bg"], fg=COLORS["header_fg"]
-        ).pack(side="left")
+    banner, text="影片轉檔 / 聲音等化 工具",
+    font=("Microsoft JhengHei", 17, "bold"),
+    bg=COLORS["header_bg"], fg=COLORS["header_fg"]
+).pack(side="left")
         tk.Label(
             banner, text="Quadro P2000 NVENC 最佳化版",
             font=("Microsoft JhengHei", 9),
