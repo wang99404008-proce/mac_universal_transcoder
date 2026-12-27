@@ -407,7 +407,11 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.btn_start.pack(side="left", padx=(0, 8))
 
         self.btn_stop = self._make_btn(bot_frame, "■ 停止", self.stop_conversion, COLORS["accent_red"], width=12, bold=True)
-        self.btn_stop.config(state="disabled")
+        self.btn_stop.config(
+            state="disabled",
+            fg="#FFFFFF",                  # 啟用時為白字
+            disabledforeground="#FFFFFF",  # 停用（待機）時也強制顯示白字
+        )
         self.btn_stop.pack(side="left")
 
     def _toggle_loudnorm(self):
