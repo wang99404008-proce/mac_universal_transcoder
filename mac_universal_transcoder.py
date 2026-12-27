@@ -1,11 +1,12 @@
 """
 mac_universal_transcoder.py
-影片轉檔 / 聲音等化 工具 (全新分頁式工作台版)
+影片轉檔 / 聲音等化 工具 (全新分頁式工作台版 - 支援轉檔中動態調整順序)
 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
 - 不內建 ffmpeg，自動讀取程式同目錄下的 ffmpeg.exe / ffprobe.exe
-- 四大分頁：檔案佇列 / 視訊與剪輯 / 聲音等化 / 輸出與進度
-- 底部常駐進度條與開始/停止控制列
-- 輸出檔案自動放入 OK 子資料夾，支援點選或雙擊自訂輸出檔名
+- 四大分頁：檔案佇列 / 視訊與剪輯 / 聲音等化 / 輸出設定
+- 底部常駐進度條與開始/停止控制列（停止鍵白字）
+- 支援狀態驅動佇列：轉檔進行中仍可調整「等待中」影片的順序、刪除或修改檔名
+- 輸出檔案自動放入 OK 子資料夾
 - 莫蘭迪藍灰配色
 """
 
@@ -106,6 +107,7 @@ def probe_video_info(file_path):
         "path": file_path,
         "name": base_name,
         "output_name": stem,
+        "status": "等待中",
         "duration_sec": 1.0,
         "duration_str": "--:--:--",
         "size_str": format_size(os.path.getsize(file_path)) if os.path.exists(file_path) else "--",
@@ -154,8 +156,8 @@ class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title("影片轉檔 / 聲音等化 工具")
-        self.geometry("1120x680")
-        self.minsize(960, 580)
+        self.geometry("1180x690")
+        self.minsize(980, 580)
         self.configure(bg=COLORS["bg"])
 
         self.jobs = []
@@ -174,7 +176,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         except Exception:
             pass
 
-        # 分頁標籤樣式
         style.configure("TNotebook", background=COLORS["bg"], borderwidth=0)
         style.configure(
             "TNotebook.Tab",
@@ -190,7 +191,6 @@ class TranscoderV5App(TkinterDnD.Tk):
             foreground=[("selected", COLORS["header_bg"])]
         )
 
-        # 表格樣式
         style.configure(
             "Custom.Treeview",
             background=COLORS["card_bg"],
@@ -209,7 +209,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         style.map("Custom.Treeview.Heading", background=[("active", "#2D4057")])
         style.map("Custom.Treeview", background=[("selected", "#D6E4F0")], foreground=[("selected", "#1A252F")])
 
-        # 進度條樣式
         style.configure(
             "Green.Horizontal.TProgressbar",
             troughcolor="#DCE4EC",
@@ -322,26 +321,26 @@ class TranscoderV5App(TkinterDnD.Tk):
         self._make_btn(toolbar, "↓ 下移", self.move_down, COLORS["accent_purple"], padx=8).pack(side="left", padx=(0, 4))
         self._make_btn(toolbar, "⤓ 置底", self.move_bottom, COLORS["accent_purple"], padx=8).pack(side="left")
 
-        # 表格區域
         table_wrap = tk.Frame(self.tab_queue, bg=COLORS["card_bg"])
         table_wrap.pack(fill="both", expand=True)
 
-        columns = ("order", "file", "out_name", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
+        columns = ("order", "status", "file", "out_name", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
         self.tree = ttk.Treeview(table_wrap, columns=columns, show="headings", selectmode="extended", style="Custom.Treeview")
         self.tree.tag_configure("even", background=COLORS["row_even"])
         self.tree.tag_configure("odd", background=COLORS["row_odd"])
 
         headers = [
-            ("order", "#", 40, "center"),
-            ("file", "原始檔案", 290, "w"),
-            ("out_name", "輸出檔名 (雙擊修改)", 190, "w"),
-            ("duration", "長度", 75, "center"),
-            ("size", "大小", 80, "center"),
-            ("res", "解析度", 90, "center"),
-            ("fps", "FPS", 60, "center"),
-            ("vcodec", "影片編碼", 80, "center"),
-            ("acodec", "音訊編碼", 80, "center"),
-            ("bitrate", "Bitrate", 95, "center"),
+            ("order", "#", 36, "center"),
+            ("status", "狀態", 72, "center"),
+            ("file", "原始檔案", 270, "w"),
+            ("out_name", "輸出檔名 (雙擊修改)", 180, "w"),
+            ("duration", "長度", 72, "center"),
+            ("size", "大小", 78, "center"),
+            ("res", "解析度", 88, "center"),
+            ("fps", "FPS", 58, "center"),
+            ("vcodec", "影片編碼", 78, "center"),
+            ("acodec", "音訊編碼", 78, "center"),
+            ("bitrate", "Bitrate", 92, "center"),
         ]
         for col, text, width, anchor in headers:
             self.tree.heading(col, text=text)
@@ -365,7 +364,7 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         tk.Label(
             self.tab_queue,
-            text="提示：支援直接拖曳影片或資料夾至清單；可按住 Ctrl / Shift 多選，按 Delete 刪除所選項目，雙擊任一列可修改輸出檔名。",
+            text="提示：轉檔進行中仍可調整「等待中」項目的順序、刪除或雙擊修改輸出檔名，下一支將依最新順序執行。",
             font=("Microsoft JhengHei", 8), bg=COLORS["card_bg"], fg=COLORS["text_muted"]
         ).pack(anchor="w", pady=(6, 0))
 
@@ -540,7 +539,7 @@ class TranscoderV5App(TkinterDnD.Tk):
         for idx, info in enumerate(self.jobs):
             tag = "even" if idx % 2 == 0 else "odd"
             iid = self.tree.insert("", "end", values=(
-                idx + 1, info["path"], info["output_name"],
+                idx + 1, info.get("status", "等待中"), info["path"], info["output_name"],
                 info["duration_str"], info["size_str"],
                 info["resolution"], info["fps"], info["v_codec"],
                 info["a_codec"], info["bitrate"]
@@ -555,20 +554,19 @@ class TranscoderV5App(TkinterDnD.Tk):
     def _get_selected_indices(self):
         return sorted(self.tree.index(item) for item in self.tree.selection())
 
-    def _check_not_running(self):
-        if self.is_running:
-            messagebox.showwarning("提示", "轉檔進行中，請先停止後再調整清單或修改檔名。")
-            return False
-        return True
+    def _is_locked_index(self, idx):
+        """只有正在轉檔中的那一支任務鎖定，其餘皆可於轉檔時調整順序"""
+        return 0 <= idx < len(self.jobs) and self.jobs[idx].get("status") == "轉檔中"
 
     def rename_selected(self):
-        if not self._check_not_running():
-            return
         indices = self._get_selected_indices()
         if not indices:
             messagebox.showinfo("提示", "請先點選一個要修改檔名的檔案。")
             return
         idx = indices[0]
+        if self._is_locked_index(idx):
+            messagebox.showwarning("提示", "此檔案正在轉檔中，無法修改輸出檔名。")
+            return
         job = self.jobs[idx]
         new_name = simpledialog.askstring(
             "修改輸出檔名",
@@ -587,57 +585,72 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.status_label.config(text=f"已修改輸出檔名為：{cleaned}")
 
     def move_up(self):
-        if not self._check_not_running():
-            return
         indices = self._get_selected_indices()
         if not indices or indices[0] == 0:
             return
         new_indices = []
         for i in indices:
+            if i == 0 or self._is_locked_index(i) or self._is_locked_index(i - 1):
+                new_indices.append(i)
+                continue
             self.jobs[i - 1], self.jobs[i] = self.jobs[i], self.jobs[i - 1]
             new_indices.append(i - 1)
         self._refresh_tree(new_indices)
 
     def move_down(self):
-        if not self._check_not_running():
-            return
         indices = self._get_selected_indices()
         if not indices or indices[-1] == len(self.jobs) - 1:
             return
         new_indices = []
         for i in reversed(indices):
+            if i == len(self.jobs) - 1 or self._is_locked_index(i) or self._is_locked_index(i + 1):
+                new_indices.append(i)
+                continue
             self.jobs[i + 1], self.jobs[i] = self.jobs[i], self.jobs[i + 1]
             new_indices.append(i + 1)
         self._refresh_tree(new_indices)
 
     def move_top(self):
-        if not self._check_not_running():
-            return
         indices = self._get_selected_indices()
         if not indices:
             return
+        if any(self._is_locked_index(i) for i in indices):
+            messagebox.showinfo("提示", "正在轉檔中的檔案無法移動，請僅選取等待中的檔案。")
+            return
+        idx_set = set(indices)
         selected = [self.jobs[i] for i in indices]
-        remaining = [j for idx, j in enumerate(self.jobs) if idx not in set(indices)]
-        self.jobs = selected + remaining
-        self._refresh_tree(list(range(len(selected))))
+        remaining = [j for idx, j in enumerate(self.jobs) if idx not in idx_set]
+
+        insert_at = 0
+        for i, j in enumerate(remaining):
+            if j.get("status") in ("已完成", "轉檔中"):
+                insert_at = i + 1
+            else:
+                break
+
+        self.jobs = remaining[:insert_at] + selected + remaining[insert_at:]
+        self._refresh_tree(list(range(insert_at, insert_at + len(selected))))
 
     def move_bottom(self):
-        if not self._check_not_running():
-            return
         indices = self._get_selected_indices()
         if not indices:
             return
+        if any(self._is_locked_index(i) for i in indices):
+            messagebox.showinfo("提示", "正在轉檔中的檔案無法移動，請僅選取等待中的檔案。")
+            return
+        idx_set = set(indices)
         selected = [self.jobs[i] for i in indices]
-        remaining = [j for idx, j in enumerate(self.jobs) if idx not in set(indices)]
+        remaining = [j for idx, j in enumerate(self.jobs) if idx not in idx_set]
         self.jobs = remaining + selected
         start = len(remaining)
         self._refresh_tree(list(range(start, start + len(selected))))
 
     def delete_selected(self):
-        if not self._check_not_running():
-            return
         indices = self._get_selected_indices()
         if not indices:
+            return
+        if any(self._is_locked_index(i) for i in indices):
+            messagebox.showwarning("提示", "無法刪除正在轉檔中的檔案，請先停止轉檔。")
             return
         idx_set = set(indices)
         self.jobs = [j for idx, j in enumerate(self.jobs) if idx not in idx_set]
@@ -646,7 +659,8 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.status_label.config(text=f"已刪除 {len(indices)} 個檔案（剩餘 {len(self.jobs)} 個）")
 
     def clear_list(self):
-        if not self._check_not_running():
+        if self.is_running:
+            messagebox.showwarning("提示", "轉檔進行中，請先停止後再整批清空。")
             return
         if not self.jobs:
             return
@@ -801,6 +815,11 @@ class TranscoderV5App(TkinterDnD.Tk):
             messagebox.showerror("找不到轉檔核心", f"請將 ffmpeg.exe 與 ffprobe.exe 放入此資料夾：\n{BUNDLE_DIR}")
             return
 
+        if not any(j.get("status") == "等待中" for j in self.jobs):
+            for j in self.jobs:
+                j["status"] = "等待中"
+            self._refresh_tree()
+
         self.is_running = True
         self.stop_requested = False
         self.btn_start.config(state="disabled")
@@ -818,23 +837,33 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.status_label.config(text="正在停止轉檔...")
 
     def _run_queue_thread(self):
-        total = len(self.jobs)
         fmt_ext = {"mp4": ".mp4", "mov": ".mov", "mpeg": ".mpg"}[self.format_var.get()]
         last_ok_dir = ""
 
-        for idx, job in enumerate(self.jobs, start=1):
-            if self.stop_requested:
+        while not self.stop_requested:
+            target_job = None
+            for job in self.jobs:
+                if job.get("status") == "等待中":
+                    target_job = job
+                    break
+
+            if target_job is None:
                 break
 
-            base_out_dir = os.path.dirname(job["path"]) if self.same_dir_var.get() else self.out_dir_var.get().strip()
+            target_job["status"] = "轉檔中"
+            self.after(0, self._refresh_tree)
+
+            base_out_dir = os.path.dirname(target_job["path"]) if self.same_dir_var.get() else self.out_dir_var.get().strip()
             ok_dir = os.path.join(base_out_dir, "OK")
             os.makedirs(ok_dir, exist_ok=True)
             last_ok_dir = ok_dir
 
-            out_path = os.path.join(ok_dir, f"{job['output_name']}{fmt_ext}")
-            cmd = self._build_ffmpeg_cmd(job, out_path)
+            out_path = os.path.join(ok_dir, f"{target_job['output_name']}{fmt_ext}")
+            cmd = self._build_ffmpeg_cmd(target_job, out_path)
 
-            self.after(0, lambda i=idx, t=total, n=f"{job['output_name']}{fmt_ext}": self.status_label.config(text=f"轉檔中 ({i}/{t})：{n}"))
+            done_cnt = sum(1 for j in self.jobs if j.get("status") == "已完成")
+            total_cnt = len(self.jobs)
+            self.after(0, lambda d=done_cnt + 1, t=total_cnt, n=f"{target_job['output_name']}{fmt_ext}": self.status_label.config(text=f"轉檔中 ({d}/{t})：{n}"))
             self.after(0, lambda: self.progress_bar.config(value=0))
 
             try:
@@ -847,15 +876,21 @@ class TranscoderV5App(TkinterDnD.Tk):
                     if self.stop_requested:
                         break
                     m = self.time_pattern.search(line)
-                    if m and job["duration_sec"] > 0:
+                    if m and target_job["duration_sec"] > 0:
                         h, mi, sec = int(m.group(1)), int(m.group(2)), float(m.group(3))
-                        pct = min((h * 3600 + mi * 60 + sec) / job["duration_sec"] * 100, 100)
+                        pct = min((h * 3600 + mi * 60 + sec) / target_job["duration_sec"] * 100, 100)
                         self.after(0, lambda p=pct: self.progress_bar.config(value=p))
-                self.current_process.wait()
+                rc = self.current_process.wait()
+                if self.stop_requested:
+                    target_job["status"] = "等待中"
+                else:
+                    target_job["status"] = "已完成" if rc == 0 else "失敗"
             except Exception as e:
+                target_job["status"] = "失敗"
                 self.after(0, lambda err=str(e): messagebox.showerror("轉檔錯誤", err))
             finally:
                 self.current_process = None
+                self.after(0, self._refresh_tree)
 
         self.after(0, lambda d=last_ok_dir: self._on_finish(d))
 
