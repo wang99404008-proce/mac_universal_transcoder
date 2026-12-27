@@ -1,9 +1,10 @@
 """
-video_transcoder_v5.py
+mac_universal_transcoder.py
 影片轉檔工具 V5.2 專業版 - 針對 Intel Xeon Silver 4114 + NVIDIA Quadro P2000 最佳化
 - 不內建 ffmpeg，自動讀取程式同目錄下的 ffmpeg.exe / ffprobe.exe
 - 預設啟用 NVIDIA NVENC 硬體加速，支援手動切換 GPU / CPU
 - 輸出檔案自動放入 OK 子資料夾，並保留原始檔名
+- 支援清單排序（上移 / 下移 / 置頂 / 置底）與刪除所選（含 Delete 鍵）/ 整批清空
 - 莫蘭迪藍灰高辨識度分層介面
 """
 
@@ -40,15 +41,17 @@ FFPROBE_BIN = get_binary_path("ffprobe")
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 VALID_EXTS = ('.mp4', '.mov', '.mkv', '.avi', '.mpeg', '.mpg', '.mxf', '.ts', '.mts', '.wmv')
 
-# 🎨 介面配色（低飽和莫蘭迪藍灰系，兼顧質感與機能區分）
+# 🎨 介面配色（低飽和莫蘭迪藍灰系）
 COLORS = {
     "bg": "#EAEFF3",           # 主視窗背景（霧藍灰）
     "card_bg": "#FFFFFF",      # 區塊卡片底色
     "header_bg": "#3A506B",    # 頂部標題列與表頭（深灰藍）
     "header_fg": "#FFFFFF",    # 標題文字
     "accent_blue": "#4A6FA5",  # 選擇檔案 / 瀏覽
-    "accent_teal": "#4F8A8B",  # 選擇資料夾 / 開啟資料夾
-    "accent_red": "#C85A53",   # 清除 / 停止
+    "accent_teal": "#4F8A8B",  # 選擇資料夾
+    "accent_purple": "#6B6F99",# 排序按鈕（上移/下移/置頂/置底）
+    "accent_amber": "#C47D4E", # 刪除所選
+    "accent_red": "#C85A53",   # 整批清空 / 停止
     "accent_green": "#4A8F6B", # 開始轉換
     "row_even": "#FFFFFF",     # 表格偶數列
     "row_odd": "#F4F7FA",      # 表格奇數列
@@ -132,7 +135,7 @@ class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title("影片轉檔工具 V5.2 專業版")
-        self.geometry("1120x760")
+        self.geometry("1160x780")
         self.configure(bg=COLORS["bg"])
 
         self.jobs = []
@@ -151,7 +154,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         except Exception:
             pass
 
-        # 表格樣式
         style.configure(
             "Custom.Treeview",
             background=COLORS["card_bg"],
@@ -170,7 +172,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         style.map("Custom.Treeview.Heading", background=[("active", "#2D4057")])
         style.map("Custom.Treeview", background=[("selected", "#D6E4F0")], foreground=[("selected", "#1A252F")])
 
-        # 進度條樣式
         style.configure(
             "Green.Horizontal.TProgressbar",
             troughcolor="#DCE4EC",
@@ -178,13 +179,13 @@ class TranscoderV5App(TkinterDnD.Tk):
             thickness=18
         )
 
-    def _make_btn(self, parent, text, cmd, bg, fg="#FFFFFF", width=None, bold=False):
+    def _make_btn(self, parent, text, cmd, bg, fg="#FFFFFF", width=None, bold=False, padx=9):
         font = ("Microsoft JhengHei", 9, "bold" if bold else "normal")
         kwargs = {
             "text": text, "command": cmd, "bg": bg, "fg": fg,
             "activebackground": "#2D4057", "activeforeground": "#FFFFFF",
             "font": font, "relief": "flat", "cursor": "hand2",
-            "padx": 10, "pady": 4, "bd": 0
+            "padx": padx, "pady": 4, "bd": 0
         }
         if width:
             kwargs["width"] = width
@@ -205,18 +206,30 @@ class TranscoderV5App(TkinterDnD.Tk):
             bg="#4A6583", fg="#EAF2F8", padx=8, pady=2
         ).pack(side="right")
 
-        # 頂部按鈕列
+        # 頂部按鈕列（加入 / 刪除 / 排序 / 輸出資料夾）
         top_btn_frame = tk.Frame(self, bg=COLORS["bg"])
         top_btn_frame.pack(fill="x", padx=12, pady=(10, 4))
 
-        self._make_btn(top_btn_frame, "＋ 選擇影片檔案", self.add_files, COLORS["accent_blue"], bold=True).pack(side="left", padx=(0, 6))
-        self._make_btn(top_btn_frame, "＋ 選擇整個資料夾", self.add_folder, COLORS["accent_teal"]).pack(side="left", padx=(0, 6))
-        self._make_btn(top_btn_frame, "清除清單", self.clear_list, COLORS["accent_red"]).pack(side="left", padx=(0, 14))
-        self._make_btn(top_btn_frame, "設定輸出資料夾", self.browse_output, "#5C6F82").pack(side="left", padx=(0, 6))
-        self._make_btn(top_btn_frame, "開啟 OK 資料夾", self.open_output_dir, "#5C6F82").pack(side="left")
+        # 加入檔案區
+        self._make_btn(top_btn_frame, "＋ 選擇影片檔案", self.add_files, COLORS["accent_blue"], bold=True).pack(side="left", padx=(0, 5))
+        self._make_btn(top_btn_frame, "＋ 選擇整個資料夾", self.add_folder, COLORS["accent_teal"]).pack(side="left", padx=(0, 12))
+
+        # 刪除區
+        self._make_btn(top_btn_frame, "刪除所選", self.delete_selected, COLORS["accent_amber"]).pack(side="left", padx=(0, 5))
+        self._make_btn(top_btn_frame, "整批清空", self.clear_list, COLORS["accent_red"]).pack(side="left", padx=(0, 12))
+
+        # 排序區
+        self._make_btn(top_btn_frame, "⤒ 置頂", self.move_top, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
+        self._make_btn(top_btn_frame, "↑ 上移", self.move_up, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
+        self._make_btn(top_btn_frame, "↓ 下移", self.move_down, COLORS["accent_purple"], padx=(0, 4))
+        self._make_btn(top_btn_frame, "⤓ 置底", self.move_bottom, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 12))
+
+        # 資料夾快捷
+        self._make_btn(top_btn_frame, "開啟 OK 資料夾", self.open_output_dir, "#5C6F82").pack(side="right")
+        self._make_btn(top_btn_frame, "設定輸出資料夾", self.browse_output, "#5C6F82").pack(side="right", padx=(0, 5))
 
         tk.Label(
-            self, text="💡 可直接將影片或資料夾拖曳到下方清單中",
+            self, text="💡 可直接拖曳影片或資料夾至清單；可按住 Ctrl / Shift 多選，按 Delete 鍵刪除所選項目",
             font=("Microsoft JhengHei", 9), bg=COLORS["bg"], fg=COLORS["text_muted"]
         ).pack(anchor="w", padx=14, pady=(2, 4))
 
@@ -229,12 +242,13 @@ class TranscoderV5App(TkinterDnD.Tk):
         )
         list_group.pack(fill="both", expand=True, padx=12, pady=4)
 
-        columns = ("file", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
+        columns = ("order", "file", "duration", "size", "res", "fps", "vcodec", "acodec", "bitrate")
         self.tree = ttk.Treeview(list_group, columns=columns, show="headings", selectmode="extended", style="Custom.Treeview")
         self.tree.tag_configure("even", background=COLORS["row_even"])
         self.tree.tag_configure("odd", background=COLORS["row_odd"])
 
         headers = [
+            ("order", "#", 42, "center"),
             ("file", "檔案", 380, "w"),
             ("duration", "長度", 85, "center"),
             ("size", "大小", 90, "center"),
@@ -258,8 +272,11 @@ class TranscoderV5App(TkinterDnD.Tk):
         list_group.grid_rowconfigure(0, weight=1)
         list_group.grid_columnconfigure(0, weight=1)
 
+        # 註冊拖放與 Delete 快捷鍵
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
+        self.tree.bind("<Delete>", lambda e: self.delete_selected())
+        self.tree.bind("<BackSpace>", lambda e: self.delete_selected())
 
         # 轉換設定區塊
         cfg_group = tk.LabelFrame(
@@ -375,6 +392,106 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.out_entry.config(state=state)
         self.btn_browse.config(state=state)
 
+    def _refresh_tree(self, select_indices=None):
+        """重繪表格並更新序號與斑馬紋，保留指定選取狀態"""
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        new_iids = []
+        for idx, info in enumerate(self.jobs):
+            tag = "even" if idx % 2 == 0 else "odd"
+            iid = self.tree.insert("", "end", values=(
+                idx + 1, info["path"], info["duration_str"], info["size_str"],
+                info["resolution"], info["fps"], info["v_codec"],
+                info["a_codec"], info["bitrate"]
+            ), tags=(tag,))
+            new_iids.append(iid)
+        if select_indices:
+            to_select = [new_iids[i] for i in select_indices if 0 <= i < len(new_iids)]
+            if to_select:
+                self.tree.selection_set(to_select)
+                self.tree.see(to_select[0])
+
+    def _get_selected_indices(self):
+        return sorted(self.tree.index(item) for item in self.tree.selection())
+
+    def _check_not_running(self):
+        if self.is_running:
+            messagebox.showwarning("提示", "轉檔進行中，請先停止後再調整清單順序或刪除檔案。")
+            return False
+        return True
+
+    # === 排序功能 ===
+    def move_up(self):
+        if not self._check_not_running():
+            return
+        indices = self._get_selected_indices()
+        if not indices or indices[0] == 0:
+            return
+        new_indices = []
+        for i in indices:
+            self.jobs[i - 1], self.jobs[i] = self.jobs[i], self.jobs[i - 1]
+            new_indices.append(i - 1)
+        self._refresh_tree(new_indices)
+
+    def move_down(self):
+        if not self._check_not_running():
+            return
+        indices = self._get_selected_indices()
+        if not indices or indices[-1] == len(self.jobs) - 1:
+            return
+        new_indices = []
+        for i in reversed(indices):
+            self.jobs[i + 1], self.jobs[i] = self.jobs[i], self.jobs[i + 1]
+            new_indices.append(i + 1)
+        self._refresh_tree(new_indices)
+
+    def move_top(self):
+        if not self._check_not_running():
+            return
+        indices = self._get_selected_indices()
+        if not indices:
+            return
+        selected = [self.jobs[i] for i in indices]
+        remaining = [j for idx, j in enumerate(self.jobs) if idx not in set(indices)]
+        self.jobs = selected + remaining
+        self._refresh_tree(list(range(len(selected))))
+
+    def move_bottom(self):
+        if not self._check_not_running():
+            return
+        indices = self._get_selected_indices()
+        if not indices:
+            return
+        selected = [self.jobs[i] for i in indices]
+        remaining = [j for idx, j in enumerate(self.jobs) if idx not in set(indices)]
+        self.jobs = remaining + selected
+        start = len(remaining)
+        self._refresh_tree(list(range(start, start + len(selected))))
+
+    # === 刪除功能 ===
+    def delete_selected(self):
+        if not self._check_not_running():
+            return
+        indices = self._get_selected_indices()
+        if not indices:
+            return
+        idx_set = set(indices)
+        self.jobs = [j for idx, j in enumerate(self.jobs) if idx not in idx_set]
+        next_sel = [min(indices[0], len(self.jobs) - 1)] if self.jobs else None
+        self._refresh_tree(next_sel)
+        self.status_label.config(text=f"已刪除 {len(indices)} 個檔案（剩餘 {len(self.jobs)} 個）")
+
+    def clear_list(self):
+        if not self._check_not_running():
+            return
+        if not self.jobs:
+            return
+        self.jobs.clear()
+        self._refresh_tree()
+        self.progress_bar["value"] = 0
+        self.status_label.config(text="已清空所有清單，就緒")
+
+    # === 加入檔案 ===
     def add_files(self):
         files = filedialog.askopenfilenames(filetypes=[("Video files", "*.mp4 *.mov *.mkv *.avi *.mpeg *.mpg *.mxf *.ts *.mts *.wmv"), ("All files", "*.*")])
         if files:
@@ -415,26 +532,9 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.status_label.config(text=f"正在讀取 {len(new_files)} 個影片資訊...")
         self.update_idletasks()
         for f in new_files:
-            info = probe_video_info(f)
-            idx = len(self.jobs)
-            tag = "even" if idx % 2 == 0 else "odd"
-            self.jobs.append(info)
-            self.tree.insert("", "end", values=(
-                info["path"], info["duration_str"], info["size_str"],
-                info["resolution"], info["fps"], info["v_codec"],
-                info["a_codec"], info["bitrate"]
-            ), tags=(tag,))
+            self.jobs.append(probe_video_info(f))
+        self._refresh_tree()
         self.status_label.config(text=f"已加入清單（共 {len(self.jobs)} 個檔案），就緒")
-
-    def clear_list(self):
-        if self.is_running:
-            messagebox.showwarning("提示", "轉檔進行中，請先停止後再清除清單。")
-            return
-        self.jobs.clear()
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        self.progress_bar["value"] = 0
-        self.status_label.config(text="就緒")
 
     def browse_output(self):
         res = filedialog.askdirectory()
@@ -562,7 +662,6 @@ class TranscoderV5App(TkinterDnD.Tk):
             os.makedirs(ok_dir, exist_ok=True)
             last_ok_dir = ok_dir
 
-            # 維持原始檔名，輸出至 OK 資料夾
             base_name = os.path.splitext(job["name"])[0]
             out_path = os.path.join(ok_dir, f"{base_name}{fmt_ext}")
             cmd = self._build_ffmpeg_cmd(job, out_path)
