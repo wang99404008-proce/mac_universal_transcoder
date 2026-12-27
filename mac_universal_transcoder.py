@@ -5,6 +5,7 @@ mac_universal_transcoder.py
 - 預設啟用 NVIDIA NVENC 硬體加速，支援手動切換 GPU / CPU
 - 輸出檔案自動放入 OK 子資料夾，並保留原始檔名
 - 支援清單排序（上移 / 下移 / 置頂 / 置底）與刪除所選（含 Delete 鍵）/ 整批清空
+- 支援 EBU R128 loudnorm 響度標準化（廣播 / 網路 / 峰值 -6 dB）
 - 莫蘭迪藍灰高辨識度分層介面
 """
 
@@ -40,6 +41,13 @@ FFPROBE_BIN = get_binary_path("ffprobe")
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 VALID_EXTS = ('.mp4', '.mov', '.mkv', '.avi', '.mpeg', '.mpg', '.mxf', '.ts', '.mts', '.wmv')
+
+# EBU R128 loudnorm 預設方案
+LOUDNORM_PRESETS = {
+    "廣播電視 (-23 LUFS / TP -6 dB)": "loudnorm=I=-23:TP=-6:LRA=11",
+    "網路 / YouTube (-16 LUFS / TP -1.5 dB)": "loudnorm=I=-16:TP=-1.5:LRA=11",
+    "對話均勻 (-16 LUFS / TP -6 dB)": "loudnorm=I=-16:TP=-6:LRA=11",
+}
 
 # 介面配色（低飽和莫蘭迪藍灰系）
 COLORS = {
@@ -135,7 +143,7 @@ class TranscoderV5App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
         self.title("影片轉檔工具 V5.2 專業版")
-        self.geometry("1160x780")
+        self.geometry("1160x810")
         self.configure(bg=COLORS["bg"])
 
         self.jobs = []
@@ -180,7 +188,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         )
 
     def _make_btn(self, parent, text, cmd, bg, fg="#FFFFFF", width=None, bold=False, padx=9):
-        # 防呆：若誤傳 tuple/list 則取整數，避免 Tkinter bad screen distance 錯誤
         if isinstance(padx, (tuple, list)):
             padx = padx[0] if padx else 9
         font = ("Microsoft JhengHei", 9, "bold" if bold else "normal")
@@ -213,26 +220,22 @@ class TranscoderV5App(TkinterDnD.Tk):
         top_btn_frame = tk.Frame(self, bg=COLORS["bg"])
         top_btn_frame.pack(fill="x", padx=12, pady=(10, 4))
 
-        # 加入檔案區
         self._make_btn(top_btn_frame, "＋ 選擇影片檔案", self.add_files, COLORS["accent_blue"], bold=True).pack(side="left", padx=(0, 5))
         self._make_btn(top_btn_frame, "＋ 選擇整個資料夾", self.add_folder, COLORS["accent_teal"]).pack(side="left", padx=(0, 12))
 
-        # 刪除區
         self._make_btn(top_btn_frame, "刪除所選", self.delete_selected, COLORS["accent_amber"]).pack(side="left", padx=(0, 5))
         self._make_btn(top_btn_frame, "整批清空", self.clear_list, COLORS["accent_red"]).pack(side="left", padx=(0, 12))
 
-        # 排序區
         self._make_btn(top_btn_frame, "⤒ 置頂", self.move_top, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
         self._make_btn(top_btn_frame, "↑ 上移", self.move_up, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
         self._make_btn(top_btn_frame, "↓ 下移", self.move_down, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 4))
         self._make_btn(top_btn_frame, "⤓ 置底", self.move_bottom, COLORS["accent_purple"], padx=7).pack(side="left", padx=(0, 12))
 
-        # 資料夾快捷
         self._make_btn(top_btn_frame, "開啟 OK 資料夾", self.open_output_dir, "#5C6F82").pack(side="right")
         self._make_btn(top_btn_frame, "設定輸出資料夾", self.browse_output, "#5C6F82").pack(side="right", padx=(0, 5))
 
         tk.Label(
-            self, text="💡 可直接拖曳影片或資料夾至清單；可按住 Ctrl / Shift 多選，按 Delete 鍵刪除所選項目",
+            self, text="可直接拖曳影片或資料夾至清單；可按住 Ctrl / Shift 多選，按 Delete 鍵刪除所選項目",
             font=("Microsoft JhengHei", 9), bg=COLORS["bg"], fg=COLORS["text_muted"]
         ).pack(anchor="w", padx=14, pady=(2, 4))
 
@@ -275,7 +278,6 @@ class TranscoderV5App(TkinterDnD.Tk):
         list_group.grid_rowconfigure(0, weight=1)
         list_group.grid_columnconfigure(0, weight=1)
 
-        # 註冊拖放與 Delete 快捷鍵
         self.tree.drop_target_register(DND_FILES)
         self.tree.dnd_bind('<<Drop>>', self.handle_drop)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
@@ -316,9 +318,10 @@ class TranscoderV5App(TkinterDnD.Tk):
 
         tk.Label(cfg_group, text="音量 %", **lbl_kw).grid(row=1, column=4, sticky="w", padx=(0, 6), pady=4)
         self.vol_var = tk.StringVar(value="100")
-        tk.Entry(cfg_group, textvariable=self.vol_var, width=10, bg="#F8FAFC", relief="solid", bd=1).grid(row=1, column=5, sticky="w", pady=4)
+        self.vol_entry = tk.Entry(cfg_group, textvariable=self.vol_var, width=10, bg="#F8FAFC", relief="solid", bd=1)
+        self.vol_entry.grid(row=1, column=5, sticky="w", pady=4)
 
-        # 第三列
+        # 第三列：裁切與自動開啟
         tk.Label(cfg_group, text="裁切起點", **lbl_kw).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=4)
         self.trim_start_var = tk.StringVar(value="")
         tk.Entry(cfg_group, textvariable=self.trim_start_var, width=18, bg="#F8FAFC", relief="solid", bd=1).grid(row=2, column=1, sticky="w", padx=(0, 24), pady=4)
@@ -334,11 +337,28 @@ class TranscoderV5App(TkinterDnD.Tk):
             activebackground=COLORS["card_bg"], font=("Microsoft JhengHei", 9)
         ).grid(row=2, column=4, columnspan=2, sticky="w", pady=4)
 
+        # 第四列：EBU R128 響度標準化 (loudnorm)
+        self.loudnorm_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            cfg_group, text="啟用 EBU R128 響度標準化 (loudnorm)",
+            variable=self.loudnorm_var, command=self._toggle_loudnorm,
+            bg=COLORS["card_bg"], fg=COLORS["accent_teal"],
+            activebackground=COLORS["card_bg"], font=("Microsoft JhengHei", 9, "bold")
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
+
+        self.loudnorm_preset_var = tk.StringVar(value="廣播電視 (-23 LUFS / TP -6 dB)")
+        self.loudnorm_combo = ttk.Combobox(
+            cfg_group, textvariable=self.loudnorm_preset_var,
+            values=list(LOUDNORM_PRESETS.keys()),
+            state="disabled", width=34
+        )
+        self.loudnorm_combo.grid(row=3, column=2, columnspan=3, sticky="w", padx=(0, 12), pady=4)
+
         tk.Label(
             cfg_group,
-            text="裁切格式可填 00:01:00 ；留空代表不裁切。轉檔完成將自動建立 OK 子資料夾並維持原始檔名。",
+            text="裁切格式可填 00:01:00 ；留空代表不裁切。啟用響度標準化時，將自動忽略「音量 %」欄位。",
             bg=COLORS["card_bg"], fg=COLORS["text_muted"], font=("Microsoft JhengHei", 8)
-        ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(2, 0))
 
         # 輸出位置區塊
         out_group = tk.LabelFrame(
@@ -389,6 +409,14 @@ class TranscoderV5App(TkinterDnD.Tk):
         self.btn_stop = self._make_btn(bot_frame, "■ 停止", self.stop_conversion, COLORS["accent_red"], width=12, bold=True)
         self.btn_stop.config(state="disabled")
         self.btn_stop.pack(side="left")
+
+    def _toggle_loudnorm(self):
+        if self.loudnorm_var.get():
+            self.loudnorm_combo.config(state="readonly")
+            self.vol_entry.config(state="disabled")
+        else:
+            self.loudnorm_combo.config(state="disabled")
+            self.vol_entry.config(state="normal")
 
     def _toggle_out_entry(self):
         state = "disabled" if self.same_dir_var.get() else "normal"
@@ -588,12 +616,17 @@ class TranscoderV5App(TkinterDnD.Tk):
         if fps_opt != "原始":
             cmd += ["-r", fps_opt]
 
-        try:
-            vol_pct = float(vol_str)
-            if vol_pct != 100.0 and vol_pct >= 0:
-                cmd += ["-af", f"volume={vol_pct / 100.0:.2f}"]
-        except Exception:
-            pass
+        # 音訊濾鏡：優先使用 EBU R128 loudnorm；未啟用才套用音量 %
+        if self.loudnorm_var.get():
+            af_filter = LOUDNORM_PRESETS[self.loudnorm_preset_var.get()]
+            cmd += ["-af", af_filter]
+        else:
+            try:
+                vol_pct = float(vol_str)
+                if vol_pct != 100.0 and vol_pct >= 0:
+                    cmd += ["-af", f"volume={vol_pct / 100.0:.2f}"]
+            except Exception:
+                pass
 
         if fmt == "mpeg":
             b_map = {"高畫質": "20000k", "標準": "15000k", "輕量快速": "8000k"}
